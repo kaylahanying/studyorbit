@@ -14,7 +14,10 @@ saved tasks. Review the dates and estimated time before confirming.
 The scheduler updates the rest of today’s evening and projects upcoming evenings
 in Calendar. Unfinished work carries over, and staged preparation becomes eligible
 on its start date. Actual time and completion history remain attached to updated
-tasks. Photo capture is currently hidden.
+tasks. On supported iPhones, use **Add study tasks → Photo** to photograph a
+worksheet, textbook, or notes. On-device text recognition and visual
+classification help the app recommend a study guide, practice questions, or a
+step-by-step walkthrough based on the material.
 
 Apple Intelligence must be enabled and its model downloaded. All processing stays
 on device. Other devices retain basic splitting with one task per line, and users

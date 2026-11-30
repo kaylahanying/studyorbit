@@ -142,6 +142,8 @@ class _HomeState extends State<Home> {
         builder: (_) => CapturePage(
           mode: mode,
           deletePhotos: store.deletePhotos,
+          showPhotoCapture:
+              !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS,
           savedTasks: List.of(store.tasks),
           history: List.of(store.history),
         ),
@@ -1732,7 +1734,7 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
     setState(() => busy = true);
     TextRecognizer? recognizer;
     String? currentPath;
-    var understoodPhoto = false;
+    var capturedPhoto = false;
     try {
       final picked = await ImagePicker().pickImage(
         source: source,
@@ -1759,12 +1761,7 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
         photoGuide = null;
         analyzedPhotoText = null;
       });
-      understoodPhoto = recognized.text.trim().isNotEmpty;
-      if (recognized.text.trim().isEmpty) {
-        fail(
-          'I couldn’t read any text. Try a clearer photo of your class material, or enter the question below.',
-        );
-      }
+      capturedPhoto = true;
     } catch (_) {
       fail(
         'Unable to scan this photo. Check camera permissions and on-device models, or use text input.',
@@ -1783,7 +1780,7 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
       if (mounted) setState(() => busy = false);
     }
     if (!mounted) return;
-    if (understoodPhoto && error == null) {
+    if (capturedPhoto && error == null) {
       await _analyzePhoto();
     } else {
       _showPhotoStep(photoWizard);
@@ -1793,7 +1790,7 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
   Future<void> _analyzePhoto() async {
     if (busy) return;
     final source = input.text.trim();
-    if (source.isEmpty || source.length > TaskUnderstanding.maxInputLength) {
+    if (source.length > TaskUnderstanding.maxInputLength) {
       fail('Enter up to 3,000 characters of readable photo text to continue.');
       _showPhotoStep(photoWizard);
       return;
@@ -1818,6 +1815,7 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
       final result = await taskUnderstanding.photoRequest(
         'classifyPhoto',
         source,
+        image: photo,
       );
       if (!mounted) return;
       setState(() {
@@ -1840,11 +1838,13 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
     }
   }
 
-  String get recommendedPhotoGoal => switch (photoCategory?['contentType']) {
-    'problems' => 'solve',
-    'exam' => 'practice',
-    _ => 'study',
+  List<String> get photoGoals => switch (photoCategory?['contentType']) {
+    'problems' => const ['solve', 'practice', 'study'],
+    'exam' => const ['practice', 'study', 'solve'],
+    _ => const ['study', 'practice'],
   };
+
+  String get recommendedPhotoGoal => photoGoals.first;
 
   static String photoGoalLabel(String goal) => switch (goal) {
     'solve' => 'Solve it step by step',
@@ -1869,6 +1869,7 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
         'photoGuide',
         analyzedPhotoText!,
         goal: photoGoal,
+        image: photo,
       );
       if (mounted) {
         setState(() => photoGuide = result);
@@ -1994,19 +1995,22 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text(
-                  'CAPTURE → CONFIRM → PLAN',
-                  style: TextStyle(
-                    fontSize: 10,
-                    color: violet,
-                    fontWeight: FontWeight.w800,
-                    letterSpacing: 2,
+                if (mode != 1)
+                  const Text(
+                    'CAPTURE → CONFIRM → PLAN',
+                    style: TextStyle(
+                      fontSize: 10,
+                      color: violet,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: 2,
+                    ),
                   ),
-                ),
                 const SizedBox(height: 12),
                 Text(
                   drafts == null
-                      ? 'Write down what you need to do.'
+                      ? mode == 1
+                            ? 'Learn from a photo'
+                            : 'Write down what you need to do.'
                       : 'Check the details before you start.',
                   style: const TextStyle(
                     fontSize: 28,
@@ -2016,7 +2020,9 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
                 const SizedBox(height: 12),
                 Text(
                   drafts == null
-                      ? 'Add today’s assignments, upcoming quizzes and tests, and any subjects that need more study time.'
+                      ? mode == 1
+                            ? 'Take a picture of a worksheet, textbook, or class notes.'
+                            : 'Add today’s assignments, upcoming quizzes and tests, and any subjects that need more study time.'
                       : draftsUseAI
                       ? 'Apple Intelligence used your input and recent study history. Review the drafts before updating your schedule.'
                       : 'Basic drafts use one task per line. Check each subject, date, and duration. Unrecognized dates default to tomorrow and durations to 30 minutes.',
@@ -2122,7 +2128,7 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
                     ),
                     const SizedBox(height: 12),
                     const Text(
-                      'Text recognition runs on your device. Photos are used for this draft and are not uploaded.',
+                      'Photo analysis runs on your device with Apple Intelligence.',
                       style: TextStyle(fontSize: 11, color: muted),
                     ),
                   ],
@@ -2228,11 +2234,7 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
                       ),
                       const SizedBox(height: 12),
                       const Text('What would you like to do with this photo?'),
-                      for (final goal in [
-                        recommendedPhotoGoal,
-                        for (final goal in ['study', 'practice', 'solve'])
-                          if (goal != recommendedPhotoGoal) goal,
-                      ])
+                      for (final goal in photoGoals)
                         ListTile(
                           contentPadding: EdgeInsets.zero,
                           selected: photoGoal == goal,
@@ -2278,7 +2280,7 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
                         ),
                         SelectableText(photoGuide!['body']!),
                         const Text(
-                          'AI-generated from recognized text. Check the photo and verify the explanation.',
+                          'AI-generated from your photo. Check the details against your class material.',
                         ),
                       ],
                     ],
@@ -2300,24 +2302,29 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
                     minLines: 7,
                     maxLines: 14,
                     decoration: InputDecoration(
-                      labelText: 'Study update',
+                      labelText: photo == null
+                          ? 'Study update'
+                          : 'Recognized text',
                       alignLabelWithHint: true,
-                      hintText: taskModel?.available == true
+                      hintText: photo != null
+                          ? 'Add missing text or correct anything the camera misread.'
+                          : taskModel?.available == true
                           ? 'For example: Math exercises are due today. I have a physics test in two weeks and need to spend more time on physics.'
                           : 'One task per line, for example:\nMath exercises due tomorrow, 30 minutes\nPhysics review today, 45 minutes',
                     ),
                   ),
                   const SizedBox(height: 14),
-                  Text(
-                    taskModel?.available == true
-                        ? 'You can describe everything in one go. When you finish speaking, Apple Intelligence drafts changes for you to review.'
-                        : 'Basic splitting: use one task per line, today / tomorrow / the day after tomorrow, in 3 days / in 2 weeks, month/day, and minutes. Apple Intelligence is needed to understand a paragraph automatically.',
-                    style: const TextStyle(
-                      color: muted,
-                      fontSize: 11,
-                      height: 1.7,
+                  if (photo == null)
+                    Text(
+                      taskModel?.available == true
+                          ? 'You can describe everything in one go. When you finish speaking, Apple Intelligence drafts changes for you to review.'
+                          : 'Basic splitting: use one task per line, today / tomorrow / the day after tomorrow, in 3 days / in 2 weeks, month/day, and minutes. Apple Intelligence is needed to understand a paragraph automatically.',
+                      style: const TextStyle(
+                        color: muted,
+                        fontSize: 11,
+                        height: 1.7,
+                      ),
                     ),
-                  ),
                   if (busy)
                     const Padding(
                       padding: EdgeInsets.symmetric(vertical: 20),
@@ -2399,7 +2406,8 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
                         busy ||
                             taskModel == null ||
                             (photo != null &&
-                                photoCategory?['category'] != 'academic')
+                                (photoCategory?['category'] != 'academic' ||
+                                    input.text.trim().isEmpty))
                         ? null
                         : () {
                             if (drafts == null) {

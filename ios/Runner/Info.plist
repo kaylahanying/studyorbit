@@ -69,9 +69,9 @@
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
 	<key>NSCameraUsageDescription</key>
-	<string>Take photos of homework to recognize study tasks on your device.</string>
+	<string>Take a photo of class material to create a personalized guide on your device.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>Choose homework photos to extract text on your device.</string>
+	<string>Choose a photo of class material to create a personalized guide on your device.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Convert spoken study tasks to text using on-device recognition only.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>

@@ -16,7 +16,7 @@ void main() {
         InMemorySharedPreferencesAsync.empty();
   });
   testWidgets(
-    'Photo wizard recommends a solution, preserves canceled captures, and rejects unrelated material',
+    'Photo wizard opens from Add study tasks, recommends a solution, and rejects unrelated photos without text',
     (tester) async {
       final messenger = tester.binding.defaultBinaryMessenger;
       const picker = MethodChannel('plugins.flutter.io/image_picker');
@@ -32,10 +32,7 @@ void main() {
       messenger.setMockMethodCallHandler(
         ocr,
         (call) async => call.method == 'vision#startTextRecognizer'
-            ? {
-                'text': academic ? 'Solve x + 2 = 5' : 'Coffee menu',
-                'blocks': <Object>[],
-              }
+            ? {'text': academic ? 'Solve x + 2 = 5' : '', 'blocks': <Object>[]}
             : null,
       );
       messenger.setMockMethodCallHandler(TaskUnderstanding.channel, (
@@ -43,13 +40,23 @@ void main() {
       ) async {
         if (call.method == 'availability') return {'available': true};
         if (call.method == 'classifyPhoto') {
+          final arguments = call.arguments as Map;
+          expect(arguments['image'], isA<Uint8List>());
+          expect(arguments['text'], academic ? 'Solve x + 2 = 5' : '');
           classifyCalls++;
           classified.complete();
           return {
             'category': academic ? 'academic' : 'nonAcademic',
             'subject': academic ? 'Math' : 'Unknown',
-            'topic': academic ? 'Linear equations' : 'Coffee menu',
+            'topic': academic ? 'Linear equations' : 'Pet photo',
             'contentType': academic ? 'problems' : 'other',
+          };
+        }
+        if (call.method == 'photoGuide') {
+          expect((call.arguments as Map)['goal'], 'solve');
+          return {
+            'title': 'Linear equation walkthrough',
+            'body': 'Subtract 2 from both sides.',
           };
         }
         return null;
@@ -60,15 +67,13 @@ void main() {
         }
       });
 
-      await tester.pumpWidget(
-        const MaterialApp(
-          home: CapturePage(
-            mode: 1,
-            deletePhotos: false,
-            showPhotoCapture: true,
-          ),
-        ),
-      );
+      final store = StudyStore();
+      await store.load();
+      store.deletePhotos = false;
+      await tester.pumpWidget(StudyOrbitApp(store: store));
+      await tester.tap(find.text('Add study tasks'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Photo'));
       await tester.pumpAndSettle();
       final camera = find.text('Take a photo');
       Future<void> capture() async {
@@ -84,7 +89,11 @@ void main() {
       await capture();
       final recommended = find.text('Solve it step by step · Recommended');
       expect(recommended, findsOneWidget);
-      expect(find.text('Show the solution'), findsOneWidget);
+      final solve = find.text('Show the solution');
+      await tester.ensureVisible(solve);
+      await tester.tap(solve);
+      await tester.pumpAndSettle();
+      expect(find.text('Linear equation walkthrough'), findsOneWidget);
 
       canceled = true;
       await tester.ensureVisible(camera);

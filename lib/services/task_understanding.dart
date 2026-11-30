@@ -218,9 +218,10 @@ class TaskUnderstanding {
     String method,
     String source, {
     String? goal,
+    Uint8List? image,
   }) async {
     if (!{'classifyPhoto', 'photoGuide'}.contains(method) ||
-        source.trim().isEmpty ||
+        (source.trim().isEmpty && (image == null || image.isEmpty)) ||
         source.length > maxInputLength) {
       throw const FormatException(
         'Use a readable photo with up to 3,000 characters.',
@@ -239,6 +240,7 @@ class TaskUnderstanding {
             'text': source.trim(),
             'referenceDate': referenceDate,
             'goal': ?goal,
+            'image': ?image,
           })
           .timeout(const Duration(seconds: 90));
       final keys = method == 'classifyPhoto'
