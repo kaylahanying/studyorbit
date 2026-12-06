@@ -122,6 +122,7 @@ class PlanAdvice {
 }
 
 class StudySnapshot {
+  static const maxEvidenceRecords = 500;
   StudySnapshot({List<StudyTask> tasks = const [], List<StudyTask> drafts = const [],
     List<HistoryEntry> history = const [], Set<String> tomorrowSubjects = const {},
     this.coursesDate, this.deletePhotos = true,
@@ -177,7 +178,7 @@ class StudySnapshot {
     }
     final subjects = jsonStrings(j['tomorrowSubjects'], max: 100, textMax: 100);
     uniqueIds(subjects);
-    final evidence = jsonList(j['evidence'], max: 500)
+    final evidence = jsonList(j['evidence'], max: maxEvidenceRecords)
         .map((item) => TextEvidence.fromJson(jsonObject(item))).toList();
     final focus = jsonList(j['focusRecords'], max: 10000)
         .map((item) => StudyFocusRecord.fromJson(jsonObject(item))).toList();

@@ -46,8 +46,34 @@ class LocalRepository {
   bool _initialized = false;
   bool _loaded = false;
   bool _uncertain = false;
-  String? warning;
+  bool _erasurePending = false;
+  String? _encryptedCleanupWarning;
+  String? _legacyCleanupWarning;
+  String? get warning {
+    if (_encryptedCleanupWarning == null) return _legacyCleanupWarning;
+    if (_legacyCleanupWarning == null) return _encryptedCleanupWarning;
+    return '$_encryptedCleanupWarning\n$_legacyCleanupWarning';
+  }
   String get _keyName => '$boxName.encryption_key';
+  String get _erasureName => '$boxName.erasure_pending';
+
+  Future<bool> _hasPendingErasure() async {
+    if (_erasurePending) return true;
+    try {
+      _erasurePending = await _secure.read(key: _erasureName) != null;
+      return _erasurePending;
+    } catch (_) {
+      throw const RepositoryException('delete_failed',
+        'Cannot verify whether local-data deletion finished. Restore secure-storage access and retry deletion before opening the library.');
+    }
+  }
+
+  Future<void> _requireNoPendingErasure() async {
+    if (await _hasPendingErasure()) {
+      throw const RepositoryException('delete_failed',
+        'Local-data deletion is unfinished. Retry clearing local data or explicitly restore a backup before opening or saving the library.');
+    }
+  }
 
   Future<T> _serialized<T>(Future<T> Function() action) {
     final result = _tail.then((_) => action());
@@ -66,6 +92,7 @@ class LocalRepository {
   }
 
   Future<Box<dynamic>> _open() async {
+    await _requireNoPendingErasure();
     if (_box != null && _box!.isOpen) return _box!;
     try {
       await _initHive();
@@ -104,7 +131,6 @@ class LocalRepository {
 
   Future<StudySnapshot> _load() async {
     _loaded = false;
-    warning = null;
     final box = await _open();
     final active = box.get('active');
     if (active != -1 && active != 0 && active != 1) _corrupt();
@@ -118,7 +144,7 @@ class LocalRepository {
       }
       if (raw != null) {
         final migrated = SnapshotCodec.decodeLegacy(raw);
-        await _saveVault(migrated);
+        await _saveVault(SnapshotCodec.encode(migrated));
         _loaded = true;
         _uncertain = false;
         await _removeLegacy();
@@ -152,36 +178,40 @@ class LocalRepository {
   Future<void> _removeLegacy() async {
     try {
       await _legacy.remove();
+      _legacyCleanupWarning = null;
     } catch (_) {
       // The encrypted commit already succeeded. Do not report it as a failed
-      // save or cause a retry to duplicate content; retry cleanup on next load.
-      warning = 'The encrypted library was saved, but the old plaintext copy could not be removed. Reopen the app to retry cleanup.';
+      // save or cause a retry to duplicate content; retry only the cleanup.
+      _legacyCleanupWarning = 'The encrypted library was saved, but the old plaintext copy could not be removed. Save again or reopen the app to retry cleanup.';
     }
   }
 
   Future<void> save(StudySnapshot snapshot) => _serialized(() async {
+    await _requireNoPendingErasure();
     if (!_loaded) await _load();
     if (_uncertain) {
       throw const RepositoryException('commit_uncertain',
         'Reopen the library before saving after an uncertain storage commit.');
     }
-    await _saveVault(snapshot);
+    await _saveVault(SnapshotCodec.encode(snapshot));
+    if (_legacyCleanupWarning != null) await _removeLegacy();
   });
 
-  /// Explicitly confirmed backup replacement may recover a damaged payload,
-  /// but never guesses a missing key or a damaged commit marker.
+  /// Explicitly confirmed backup replacement may finish pending erasure or
+  /// recover a damaged payload, but never guesses a missing key or commit marker.
   Future<void> replace(StudySnapshot snapshot) => _serialized(() async {
+    final bytes = SnapshotCodec.encode(snapshot);
+    if (await _hasPendingErasure()) await _deleteAll();
     if (_uncertain) {
       throw const RepositoryException('commit_uncertain',
         'Reopen the library before replacing an uncertain storage commit.');
     }
-    await _saveVault(snapshot);
+    await _saveVault(bytes);
     _loaded = true;
     await _removeLegacy();
   });
 
-  Future<void> _saveVault(StudySnapshot snapshot) async {
-    final bytes = SnapshotCodec.encode(snapshot);
+  Future<void> _saveVault(List<int> bytes) async {
     final box = await _open();
     final active = box.get('active');
     if (active != -1 && active != 0 && active != 1) _corrupt();
@@ -212,13 +242,13 @@ class LocalRepository {
       throw const RepositoryException('save_failed',
         'The commit failed. Previous committed records remain active. Free device storage and retry.');
     }
-    warning = null;
     try {
       await box.delete('snapshot_${1 - next}');
       await box.flush();
       await box.compact();
+      _encryptedCleanupWarning = null;
     } catch (_) {
-      warning = 'The new library was saved, but older encrypted frames could not be removed. Free device storage and save again.';
+      _encryptedCleanupWarning = 'The new library was saved, but older encrypted frames could not be removed. Free device storage and save again.';
     }
   }
 
@@ -227,18 +257,34 @@ class LocalRepository {
   Future<StudySnapshot> importBackup(Uint8List bytes, String password) =>
       _backups.decode(bytes, password);
 
-  Future<void> deleteAll() => _serialized(() async {
+  Future<void> deleteAll() => _serialized(_deleteAll);
+
+  Future<void> _deleteAll() async {
+    // Persist intent before touching either data store so a restart cannot
+    // migrate surviving plaintext back into a library the user chose to erase.
+    _erasurePending = true;
+    try {
+      await _secure.write(key: _erasureName, value: 'pending');
+      if (await _secure.read(key: _erasureName) != 'pending') {
+        throw StateError('Deletion intent was not retained');
+      }
+    } catch (_) {
+      throw const RepositoryException('delete_failed',
+        'Local-data deletion could not be safely started. No data was deleted. Restore secure-storage access and retry deletion.');
+    }
     var failed = false;
     try {
       await _initHive();
       if (_box != null && _box!.isOpen) await _box!.close();
       _box = null;
       await Hive.deleteBoxFromDisk(boxName);
+      _encryptedCleanupWarning = null;
     } catch (_) {
       failed = true;
     }
     try {
       await _legacy.remove();
+      _legacyCleanupWarning = null;
     } catch (_) {
       failed = true;
     }
@@ -247,6 +293,9 @@ class LocalRepository {
     if (!failed) {
       try {
         await _secure.delete(key: _keyName);
+        if (await _secure.read(key: _keyName) != null) {
+          throw StateError('The device key was not removed');
+        }
       } catch (_) {
         failed = true;
       }
@@ -254,12 +303,22 @@ class LocalRepository {
     _key = null;
     _loaded = false;
     _uncertain = false;
-    warning = null;
     if (failed) {
       throw const RepositoryException('delete_failed',
-        'Some local data could not be deleted. Retry deletion before using this device for another student.');
+        'Some local data could not be deleted. Retry clearing local data or explicitly restore a backup before using the library.');
     }
-  });
+    // Clear intent last, only after both data stores and the key are gone.
+    try {
+      await _secure.delete(key: _erasureName);
+      if (await _secure.read(key: _erasureName) != null) {
+        throw StateError('Deletion intent was not removed');
+      }
+    } catch (_) {
+      throw const RepositoryException('delete_failed',
+        'Local data was removed, but deletion could not be finalized. Restore secure-storage access and retry clearing local data.');
+    }
+    _erasurePending = false;
+  }
 
   Future<void> close() => _serialized(() async {
     if (_box != null && _box!.isOpen) await _box!.close();

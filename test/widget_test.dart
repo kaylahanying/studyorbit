@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -144,6 +145,67 @@ void main() {
     expect(store.drafts, isEmpty);
     expect(gateway.requests, isEmpty);
     expect(gateway.statusCalls, 0);
+  });
+
+  testWidgets('Full source library can be freed without losing capture input or other records', (tester) async {
+    size(tester, 375);
+    final repository = MemoryStudyRepository(initial: StudySnapshot(evidence:
+      List.generate(StudySnapshot.maxEvidenceRecords, (i) => TextEvidence(
+        id: 'source-$i', text: 'Source $i', createdAt: DateTime(2026, 11, 2)))));
+    final gateway = FakeHostedGateway();
+    final store = await controller(repository: repository, gateway: gateway);
+    await openCapture(tester, store);
+    await tester.enterText(find.byType(TextField), 'Math review, 20 minutes');
+    await tapText(tester, 'Create basic drafts locally');
+    expect(find.textContaining('Saved sources are full.'), findsOneWidget);
+    expect(store.evidence.length, StudySnapshot.maxEvidenceRecords);
+    await tapText(tester, 'Manage saved sources');
+    await tapText(tester, 'Source 499');
+    await tapText(tester, 'Delete saved source');
+    await tapText(tester, 'Cancel');
+    expect(store.evidence.length, StudySnapshot.maxEvidenceRecords);
+    repository.failWrites = true;
+    await tapText(tester, 'Delete saved source');
+    await tapText(tester, 'Delete source');
+    expect(store.evidence.length, StudySnapshot.maxEvidenceRecords);
+    expect(find.textContaining('Unable to delete source.'), findsOneWidget);
+    repository.failWrites = false;
+    await tapText(tester, 'Delete saved source');
+    await tapText(tester, 'Delete source');
+    expect(store.evidence.length, StudySnapshot.maxEvidenceRecords - 1);
+    expect(store.evidence.any((source) => source.id == 'source-499'), isFalse);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(find.byType(TextField)).controller!.text, 'Math review, 20 minutes');
+    await tapText(tester, 'Create basic drafts locally');
+    expect(store.drafts.single.title, 'Math review, 20 minutes');
+    expect(store.evidence.length, StudySnapshot.maxEvidenceRecords);
+    expect(store.evidence.last.text, 'Math review, 20 minutes');
+    expect(gateway.requests, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('AI planning rejects a real task edit while its response is pending', (tester) async {
+    size(tester);
+    final response = Completer<Map<String, dynamic>>();
+    final gateway = FakeHostedGateway()..respond = (operation, input) => response.future;
+    final store = await controller(gateway: gateway);
+    await store.add([StudyTask(id: 'a', title: 'Practice equations', subject: 'Math',
+      due: null, minutes: 30)]);
+    await tester.pumpWidget(StudyOrbitApp(store: store));
+    await tapText(tester, 'Tomorrow');
+    await tapText(tester, 'AI plan');
+    await tapText(tester, 'Share text once');
+    expect(gateway.requests, hasLength(1));
+    await store.saveTask(store.tasks.single.copyWith(remainingSeconds: 1200));
+    response.complete({'order': ['a'], 'dependencies': <String, dynamic>{},
+      'reasons': {'a': 'Outdated plan'}, 'suggestions': <dynamic>[]});
+    await tester.pumpAndSettle();
+    expect(find.textContaining('AI planning failed.'), findsOneWidget);
+    expect(store.snapshot.adviceByDate, isEmpty);
+    expect(store.tasks.single.remainingSeconds, 1200);
+    expect(store.drafts, isEmpty);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('Task editor returns an immutable copy with independent remaining estimate', (tester) async {

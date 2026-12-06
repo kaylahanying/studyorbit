@@ -15,6 +15,8 @@ class MemoryRepository extends LocalRepository {
   bool failSave = false, failLoad = false;
   int writes = 0;
   Completer<void>? saveGate;
+  Object? deleteError;
+  Completer<void>? deleteGate;
   @override
   Future<StudySnapshot> load() async {
     if (failLoad) throw const RepositoryException('corrupt', 'Cannot read saved records.');
@@ -32,7 +34,11 @@ class MemoryRepository extends LocalRepository {
   @override
   Future<void> replace(StudySnapshot snapshot) => save(snapshot);
   @override
-  Future<void> deleteAll() async { saved = StudySnapshot(); }
+  Future<void> deleteAll() async {
+    saved = StudySnapshot();
+    if (deleteGate != null) await deleteGate!.future;
+    if (deleteError != null) throw deleteError!;
+  }
   @override
   Future<void> close() async {}
 }
@@ -231,8 +237,8 @@ void main() {
     PlanAdvice advice(String id) => PlanAdvice(order: ['b', 'a'],
       dependencies: {'b': ['a']}, reasons: {'b': 'After a'},
       suggestions: [task(id).copyWith(title: 'Review feedback', suggested: true)]);
-    await controller.applyAdvice(day, advice('suggestion-1'));
-    await controller.applyAdvice(day, advice('suggestion-2'));
+    await controller.applyAdvice(day, advice('suggestion-1'), basedOn: controller.snapshot);
+    await controller.applyAdvice(day, advice('suggestion-2'), basedOn: controller.snapshot);
     expect(controller.drafts.length, 1);
     expect(controller.drafts.single.suggested, isTrue);
     expect(controller.tasks.length, 2);
@@ -244,7 +250,7 @@ void main() {
     expect(reopened.snapshot.adviceByDate.containsKey('2026-11-02'), isTrue);
     final before = controller.snapshot;
     await expectLater(controller.applyAdvice(day, PlanAdvice(order: ['missing'],
-      dependencies: {}, reasons: {}, suggestions: [])), throwsA(isA<RepositoryException>()));
+      dependencies: {}, reasons: {}, suggestions: []), basedOn: controller.snapshot), throwsA(isA<RepositoryException>()));
     expect(identical(controller.snapshot, before), isTrue);
   });
 
@@ -265,5 +271,113 @@ void main() {
     expect(controller.tasks, isEmpty);
     expect(repository.saved.tasks, isEmpty);
     expect(controller.error, contains('hosted session could not be ended'));
+  });
+
+  for (final error in <Object>[
+    const RepositoryException('delete_failed', 'Partial deletion'),
+    StateError('Unexpected deletion failure'),
+  ]) {
+    test('Partial clear blocks queued writes and reload until deletion is retried: ${error.runtimeType}', () async {
+      await controller.add([task('erased')]);
+      final gate = Completer<void>();
+      repository.deleteGate = gate;
+      repository.deleteError = error;
+      final clearing = expectLater(controller.clear(), throwsA(isA<RepositoryException>()));
+      final writing = expectLater(controller.add([task('queued')]), throwsA(isA<RepositoryException>()));
+      await Future<void>.delayed(Duration.zero);
+      gate.complete();
+      await Future.wait([clearing, writing]);
+      final writes = repository.writes;
+      expect(repository.saved.tasks, isEmpty);
+      await controller.load();
+      await expectLater(controller.add([task('later')]), throwsA(isA<RepositoryException>()));
+      expect(repository.writes, writes);
+      expect(repository.saved.tasks, isEmpty);
+      repository.deleteError = null;
+      await controller.clear();
+      await controller.add([task('fresh')]);
+      expect(repository.saved.tasks.single.id, 'fresh');
+      expect(controller.tasks.single.id, 'fresh');
+    });
+  }
+
+  test('Explicit backup recovery can unlock editing after partial erasure', () async {
+    await controller.add([task('old')]);
+    repository.deleteError = StateError('Partial deletion');
+    await expectLater(controller.clear(), throwsA(isA<RepositoryException>()));
+    await controller.restoreBackup(StudySnapshot(tasks: [task('restored')]));
+    await controller.add([task('new')]);
+    expect(repository.saved.tasks.map((item) => item.id), ['restored', 'new']);
+  });
+
+  for (final change in <String, StudyTask Function(StudyTask)>{
+    'deadline': (item) => item.copyWith(due: DateTime(2026, 11, 2, 17), dueTimeKnown: true),
+    'remaining time': (item) => item.copyWith(remainingSeconds: 60),
+    'priority': (item) => item.copyWith(weak: true, difficulty: 4),
+    'prerequisite steps': (item) => item.copyWith(steps: ['Complete b first']),
+  }.entries) {
+    test('Editing ${change.key} invalidates saved and in-flight AI advice', () async {
+      await controller.add([task('a'), task('b')]);
+      final advice = PlanAdvice(order: ['b', 'a'], dependencies: {},
+        reasons: {'b': 'Old AI reason'}, suggestions: []);
+      await controller.applyAdvice(day, advice, basedOn: controller.snapshot);
+      expect(controller.planFor(day).blocks.first.taskId, 'b');
+      final requested = controller.snapshot;
+      await controller.saveTask(change.value(controller.tasks.first));
+      final writes = repository.writes;
+      await expectLater(controller.applyAdvice(day, advice, basedOn: requested),
+        throwsA(isA<RepositoryException>().having((error) => error.code, 'code', 'advice_stale')));
+      expect(repository.writes, writes);
+      expect(controller.snapshot.adviceByDate, isEmpty);
+      expect(controller.planFor(day).blocks.where((block) => block.taskId != null)
+        .any((block) => block.subtitle.contains('Old AI reason')), isFalse);
+    });
+  }
+
+  test('Queued study edits reject old advice and its new suggestions', () async {
+    await controller.add([task('a')]);
+    final requested = controller.snapshot;
+    final gate = Completer<void>();
+    repository.saveGate = gate;
+    final edited = controller.updateCourses({'Physics'}, calendarDayAfter(day));
+    final applied = expectLater(controller.applyAdvice(day, PlanAdvice(order: ['a'],
+      dependencies: {}, reasons: {}, suggestions: [task('stale-suggestion')]),
+      basedOn: requested), throwsA(isA<RepositoryException>()));
+    gate.complete();
+    await edited;
+    await applied;
+    expect(controller.tomorrowSubjects, {'Physics'});
+    expect(controller.drafts, isEmpty);
+    expect(controller.snapshot.adviceByDate, isEmpty);
+  });
+
+  test('Full evidence library permits explicit selected deletion and later capture without losing quotations', () async {
+    final records = List.generate(StudySnapshot.maxEvidenceRecords, (i) =>
+      TextEvidence(id: 'source-$i', text: 'Source $i', createdAt: day));
+    repository.saved = StudySnapshot(evidence: records,
+      tasks: [task('a').copyWith(sourceCaptureId: 'source-0', sourceQuote: 'Source 0')],
+      drafts: [task('draft').copyWith(sourceCaptureId: 'source-0', sourceQuote: 'Source 0')]);
+    await controller.load();
+    final next = TextEvidence(id: 'new', text: 'New source', createdAt: day);
+    await controller.saveEvidence(records.first);
+    await expectLater(controller.saveEvidence(next),
+      throwsA(isA<RepositoryException>().having((error) => error.code, 'code', 'evidence_limit')));
+    expect(controller.evidence.map((item) => item.id), records.map((item) => item.id));
+    repository.failSave = true;
+    await expectLater(controller.deleteEvidence('source-0'), throwsA(isA<RepositoryException>()));
+    expect(controller.evidence.length, StudySnapshot.maxEvidenceRecords);
+    repository.failSave = false;
+    await controller.deleteEvidence('source-0');
+    await controller.saveEvidence(next);
+    expect(controller.evidence.length, StudySnapshot.maxEvidenceRecords);
+    expect(controller.evidence.any((item) => item.id == 'source-0'), isFalse);
+    expect(controller.evidence.last.text, 'New source');
+    expect(controller.tasks.single.sourceQuote, 'Source 0');
+    expect(controller.drafts.single.sourceQuote, 'Source 0');
+    final reopened = StudyController(repository: repository, gateway: gateway);
+    addTearDown(reopened.dispose);
+    await reopened.load();
+    expect(reopened.evidence.last.id, 'new');
+    expect(reopened.tasks.single.sourceQuote, 'Source 0');
   });
 }

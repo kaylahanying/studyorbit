@@ -307,6 +307,11 @@ class _CapturePageState extends State<CapturePage> {
                 icon: Icon(feedback ? Icons.save_outlined : Icons.auto_awesome_outlined),
                 label: Text(feedback ? 'Save feedback locally' : 'Extract tasks with AI'))),
             if (!feedback) TextButton(onPressed: busy ? null : () => createDrafts(basic: true), child: const Text('Create basic drafts locally')),
+            TextButton.icon(onPressed: busy ? null : () async {
+              await manageSavedSources(context, widget.store);
+              if (mounted) setState(() {});
+            }, icon: const Icon(Icons.folder_open_outlined),
+                label: const Text('Manage saved sources')),
           ] else ...[
             if (drafts!.isEmpty) const Text('No tasks to confirm. Saved evidence remains available to future approved plans.'),
             for (var i = 0; i < drafts!.length; i++) draftCard(i),

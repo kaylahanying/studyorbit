@@ -23,6 +23,7 @@ class StudyController extends ChangeNotifier {
   StudySnapshot _snapshot = StudySnapshot();
   Future<void> _tail = Future.value();
   bool _ready = false, _blocked = false, _disposed = false;
+  bool _erasurePending = false;
   int _pending = 0;
   String? _error;
 
@@ -48,8 +49,9 @@ class StudyController extends ChangeNotifier {
     final result = _tail.then((_) async {
       try {
         if (_blocked && !allowBlocked) {
-          throw const RepositoryException('load_required',
-            'Saved records could not be opened safely. Reload, restore a backup, or explicitly clear local data before editing.');
+          throw RepositoryException('load_required', _erasurePending
+            ? 'Local deletion was incomplete. Retry deleting local data or explicitly restore a backup before editing.'
+            : 'Saved records could not be opened safely. Reload, restore a backup, or explicitly clear local data before editing.');
         }
         if (needsLoad && !_ready) await _loadSaved();
         return await action();
@@ -72,6 +74,10 @@ class StudyController extends ChangeNotifier {
   }
 
   Future<void> _loadSaved() async {
+    if (_erasurePending) {
+      throw const RepositoryException('delete_failed',
+        'Local deletion was incomplete. Retry deletion or explicitly restore a backup; reloading cannot safely resume editing.');
+    }
     try {
       final saved = await _repository.load();
       _snapshot = saved;
@@ -104,12 +110,16 @@ class StudyController extends ChangeNotifier {
     _snapshot = candidate;
     _ready = true;
     _blocked = false;
+    _erasurePending = false;
     _error = _repository.warning;
   }
 
-  Future<void> _mutate(StudySnapshot? Function() change) => _enqueue(() async {
+  Future<void> _mutate(StudySnapshot? Function() change,
+      {bool invalidateAdvice = true}) => _enqueue(() async {
     final candidate = change();
-    if (candidate != null) await _commit(candidate);
+    if (candidate != null) {
+      await _commit(invalidateAdvice ? candidate.copyWith(adviceByDate: {}) : candidate);
+    }
   });
 
   List<HistoryEntry> _history(String message) =>
@@ -146,15 +156,8 @@ class StudyController extends ChangeNotifier {
 
   Future<void> deleteTask(StudyTask task) => _mutate(() {
     final saved = _task(task.id);
-    final advice = snapshot.adviceByDate.map((day, plan) => MapEntry(day, PlanAdvice(
-      order: plan.order.where((id) => id != saved.id).toList(),
-      dependencies: Map.fromEntries(plan.dependencies.entries
-        .where((entry) => entry.key != saved.id)
-        .map((entry) => MapEntry(entry.key, entry.value.where((id) => id != saved.id).toList()))),
-      reasons: Map.fromEntries(plan.reasons.entries.where((entry) => entry.key != saved.id)),
-      suggestions: plan.suggestions)));
     return snapshot.copyWith(tasks: tasks.where((item) => item.id != saved.id).toList(),
-      adviceByDate: advice, history: _history('Deleted task: ${saved.title}'));
+      history: _history('Deleted task: ${saved.title}'));
   });
 
   Future<void> toggle(StudyTask task) => _mutate(() {
@@ -177,11 +180,11 @@ class StudyController extends ChangeNotifier {
   }
 
   Future<void> setDeletePhotos(bool value) =>
-      _mutate(() => snapshot.copyWith(deletePhotos: value));
+      _mutate(() => snapshot.copyWith(deletePhotos: value), invalidateAdvice: false);
 
   // Focus records retain their deduplication ids and actual spent time. Clearing
   // the activity feed must never make a retry count a focus segment twice.
-  Future<void> clearHistory() => _mutate(() => snapshot.copyWith(history: []));
+  Future<void> clearHistory() => _mutate(() => snapshot.copyWith(history: []), invalidateAdvice: false);
 
   Future<void> saveEvidence(TextEvidence item) => _mutate(() {
     final existing = evidence.where((entry) => entry.id == item.id);
@@ -192,7 +195,16 @@ class StudyController extends ChangeNotifier {
       }
       return null;
     }
+    if (evidence.length >= StudySnapshot.maxEvidenceRecords) {
+      throw const RepositoryException('evidence_limit',
+        'Saved sources are full. Use Manage saved sources to delete a selected source, then retry. Your current input is unchanged.');
+    }
     return snapshot.copyWith(evidence: [...evidence, item]);
+  });
+
+  Future<void> deleteEvidence(String id) => _mutate(() {
+    if (!evidence.any((source) => source.id == id)) return null;
+    return snapshot.copyWith(evidence: evidence.where((source) => source.id != id).toList());
   });
 
   /// Upsert only the supplied drafts. Other captures and edits are retained.
@@ -205,13 +217,18 @@ class StudyController extends ChangeNotifier {
       }
       return snapshot.copyWith(drafts: [
         ...drafts.map((task) => updates.remove(task.id) ?? task), ...updates.values]);
-    });
+    }, invalidateAdvice: false);
   }
 
   Future<void> discardDraft(String id) => _mutate(() =>
-      snapshot.copyWith(drafts: drafts.where((task) => task.id != id).toList()));
+      snapshot.copyWith(drafts: drafts.where((task) => task.id != id).toList()), invalidateAdvice: false);
 
-  Future<void> applyAdvice(DateTime day, PlanAdvice advice) => _mutate(() {
+  Future<void> applyAdvice(DateTime day, PlanAdvice advice,
+      {required StudySnapshot basedOn}) => _mutate(() {
+    if (!identical(snapshot, basedOn)) {
+      throw const RepositoryException('advice_stale',
+        'Your library changed while AI advice was being prepared. Request a new plan; no advice or suggestions were applied.');
+    }
     final checked = PlanAdvice.fromJson(advice.toJson());
     final eligible = tasks.where((task) => !task.done && task.remainingSeconds > 0 &&
       (task.deferredUntil == null || !dayOnly(task.deferredUntil!).isAfter(dayOnly(day))))
@@ -235,7 +252,7 @@ class StudyController extends ChangeNotifier {
     }
     return snapshot.copyWith(adviceByDate: {...snapshot.adviceByDate,
       calendarDateKey(day): checked}, drafts: [...drafts, ...suggestions]);
-  });
+  }, invalidateAdvice: false);
 
   EveningPlan planFor(DateTime day, {DateTime? from}) {
     final advice = snapshot.adviceByDate[calendarDateKey(day)];
@@ -294,10 +311,17 @@ class StudyController extends ChangeNotifier {
     } catch (_) {
       warnings.add('Some retained photos could not be removed. Retry clearing local data.');
     }
-    if (deletionError != null) throw deletionError;
+    if (deletionError != null) {
+      _blocked = true;
+      _ready = false;
+      _erasurePending = true;
+      throw const RepositoryException('delete_failed',
+        'Local deletion was incomplete. Editing is blocked to avoid restoring erased records. Retry deletion or explicitly restore a backup.');
+    }
     _snapshot = StudySnapshot();
     _ready = true;
     _blocked = false;
+    _erasurePending = false;
     _error = warnings.isEmpty ? null : warnings.join(' ');
   }, needsLoad: false, allowBlocked: true);
 

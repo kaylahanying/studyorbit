@@ -25,6 +25,7 @@ part 'ui/task_editor.dart';
 part 'ui/focus_page.dart';
 part 'ui/hosted_controls.dart';
 part 'ui/backup_controls.dart';
+part 'ui/evidence_controls.dart';
 
 const ink = Color(0xFF222541),
     muted = Color(0xFF7B7D92),
@@ -200,7 +201,7 @@ class _HomeState extends State<Home> {
       }
       final now = DateTime.now();
       final advice = await client.advisePlan(context: snapshot, day: day, now: now, consent: true);
-      await store.applyAdvice(day, advice);
+      await store.applyAdvice(day, advice, basedOn: snapshot);
       if (mounted) {
         setState(() {
           localPlan = false;
@@ -1532,18 +1533,13 @@ class _HomeState extends State<Home> {
             style: const TextStyle(fontSize: 11, color: muted),
           ),
         ),
-      if (store.evidence.isNotEmpty) ...[
-        const SizedBox(height: 20),
-        const Text('Saved sources and marked feedback',
-            style: TextStyle(fontSize: 19, fontWeight: FontWeight.w700)),
-        for (final source in store.evidence.reversed)
-          Card(child: ExpansionTile(
-            title: Text(source.feedback ? 'Marked feedback' : 'Task source'),
-            subtitle: Text('${source.createdAt.year}/${source.createdAt.month}/${source.createdAt.day}'),
-            children: [Padding(padding: const EdgeInsets.all(16),
-                child: SelectableText(source.text))],
-          )),
-      ],
+      const SizedBox(height: 20),
+      ListTile(
+        title: const Text('Saved sources and marked feedback'),
+        subtitle: Text('${store.evidence.length}/${StudySnapshot.maxEvidenceRecords} saved sources'),
+        trailing: const Icon(Icons.chevron_right),
+        onTap: () => manageSavedSources(context, store),
+      ),
       const SizedBox(height: 20),
       const Text(
         '$appDisplayName\nHosted AI requires approval for every request. Scheduling, OCR and speech stay on device. Password-encrypted backups move your library without sync.',

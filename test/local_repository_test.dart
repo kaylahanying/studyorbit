@@ -31,6 +31,36 @@ class DiscardingSecureStorage extends FlutterSecureStorage {
     WebOptions? webOptions, AppleOptions? mOptions, WindowsOptions? wOptions}) async {}
 }
 
+class FailingErasureSecureStorage extends FlutterSecureStorage {
+  bool failIntentWrite = false;
+  bool discardIntentWrite = false;
+  bool failIntentDelete = false;
+
+  @override
+  Future<void> write({required String key, required String? value,
+    AppleOptions? iOptions, AndroidOptions? aOptions, LinuxOptions? lOptions,
+    WebOptions? webOptions, AppleOptions? mOptions, WindowsOptions? wOptions}) async {
+    if (key.endsWith('.erasure_pending')) {
+      if (failIntentWrite) throw StateError('Secure storage unavailable');
+      if (discardIntentWrite) return;
+    }
+    await super.write(key: key, value: value, iOptions: iOptions,
+      aOptions: aOptions, lOptions: lOptions, webOptions: webOptions,
+      mOptions: mOptions, wOptions: wOptions);
+  }
+
+  @override
+  Future<void> delete({required String key,
+    AppleOptions? iOptions, AndroidOptions? aOptions, LinuxOptions? lOptions,
+    WebOptions? webOptions, AppleOptions? mOptions, WindowsOptions? wOptions}) async {
+    if (key.endsWith('.erasure_pending') && failIntentDelete) {
+      throw StateError('Secure storage unavailable');
+    }
+    await super.delete(key: key, iOptions: iOptions, aOptions: aOptions,
+      lOptions: lOptions, webOptions: webOptions, mOptions: mOptions, wOptions: wOptions);
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   late Directory directory;
@@ -115,12 +145,95 @@ void main() {
     expect(migrated.tasks.length, 1);
     expect(repository.warning, contains('plaintext copy'));
     expect(legacy.raw, isNotNull);
+    final box = Hive.box<dynamic>(boxName);
+    final active = box.get('active');
     final reloaded = await repository.load();
-    expect(reloaded.tasks.length, 1);
+    expect(reloaded.toJson(), migrated.toJson());
+    expect(box.get('active'), active);
+    expect(repository.warning, contains('plaintext copy'));
     expect(legacy.removals, 2);
     legacy.failRemove = false;
-    expect((await repository.load()).tasks.length, 1);
+    expect((await repository.load()).toJson(), migrated.toJson());
+    expect(box.get('active'), active);
     expect(legacy.raw, isNull);
+    expect(repository.warning, isNull);
+  });
+
+  for (final replace in [false, true]) {
+    test('${replace ? 'Replacement' : 'Save'} retries legacy cleanup without losing warnings or encrypted commits', () async {
+      legacy.failRemove = true;
+      final migrated = await repository.load();
+      final box = Hive.box<dynamic>(boxName);
+      final initialActive = box.get('active') as int;
+      final latest = migrated.copyWith(tasks: [
+        StudyTask.fromJson({...migrated.tasks.single.toJson(), 'title': 'Latest private study title'}),
+      ]);
+      Future<void> persist() => replace ? repository.replace(latest) : repository.save(latest);
+
+      await persist();
+      expect(legacy.removals, 2);
+      expect(legacy.raw, isNotNull);
+      expect(repository.warning, contains('plaintext copy'));
+      expect(box.get('active'), 1 - initialActive);
+
+      legacy.failRemove = false;
+      await persist();
+      expect(legacy.removals, 3);
+      expect(legacy.raw, isNull);
+      expect(repository.warning, isNull);
+      expect(box.get('active'), initialActive);
+      final envelope = box.get('snapshot_$initialActive') as String;
+      expect(envelope, isNot(contains('Latest private study title')));
+      expect(box.containsKey('snapshot_${1 - initialActive}'), isFalse);
+
+      await repository.close();
+      expect((await repository.load()).toJson(), latest.toJson());
+      expect(box.isOpen, isFalse);
+      expect(Hive.box<dynamic>(boxName).get('active'), initialActive);
+    });
+  }
+
+  test('Encrypted-frame and legacy cleanup warnings clear independently after successful cleanup', () async {
+    legacy.failRemove = true;
+    final migrated = await repository.load();
+    final latest = migrated.copyWith(tasks: [
+      StudyTask.fromJson({...migrated.tasks.single.toJson(), 'title': 'Latest encrypted title'}),
+    ]);
+    Future<void> failCompaction() => IOOverrides.runZoned(
+      () => repository.save(latest),
+      // The open vault remains writable; only creation of compaction output fails.
+      createFile: (path) => throw FileSystemException('Compaction output unavailable', path),
+    );
+
+    await failCompaction();
+    expect(repository.warning, contains('older encrypted frames'));
+    expect(repository.warning, contains('plaintext copy'));
+    final active = Hive.box<dynamic>(boxName).get('active');
+
+    // Reopening also lets Hive retry a previously failed compaction.
+    await repository.close();
+    expect((await repository.load()).toJson(), latest.toJson());
+    expect(Hive.box<dynamic>(boxName).get('active'), active);
+    expect(repository.warning, contains('older encrypted frames'));
+    expect(repository.warning, contains('plaintext copy'));
+    await repository.save(latest);
+    expect(repository.warning, isNot(contains('older encrypted frames')));
+    expect(repository.warning, contains('plaintext copy'));
+
+    await failCompaction();
+    expect(repository.warning, contains('older encrypted frames'));
+    expect(repository.warning, contains('plaintext copy'));
+    legacy.failRemove = false;
+    expect((await repository.load()).toJson(), latest.toJson());
+    expect(legacy.raw, isNull);
+    expect(repository.warning, contains('older encrypted frames'));
+    expect(repository.warning, isNot(contains('plaintext copy')));
+
+    await repository.close();
+    expect((await repository.load()).toJson(), latest.toJson());
+    await repository.save(latest);
+    expect(repository.warning, isNull);
+    expect((await repository.load()).toJson(), latest.toJson());
   });
 
   test('Vault authentication failure refuses ordinary writes; confirmed replacement recovers', () async {
@@ -144,6 +257,122 @@ void main() {
     await const FlutterSecureStorage().delete(key: '$boxName.encryption_key');
     await expectLater(repository.load(), throwsA(isA<RepositoryException>()));
     expect(await Hive.boxExists(boxName), isTrue);
+  });
+
+  test('Pending erasure blocks surviving plaintext across repository restarts until deletion succeeds', () async {
+    legacy.failRemove = true;
+    final saved = await repository.load();
+    final deletionFailed = throwsA(isA<RepositoryException>()
+      .having((error) => error.code, 'code', 'delete_failed'));
+    await expectLater(repository.deleteAll(), deletionFailed);
+    expect(await Hive.boxExists(boxName), isFalse);
+    expect(legacy.raw, isNotNull);
+    await expectLater(repository.load(), deletionFailed);
+    await expectLater(repository.save(saved), deletionFailed);
+
+    await repository.close();
+    repository = LocalRepository(boxName: boxName, legacy: legacy,
+      initialize: () async => Hive.init(directory.path));
+    await expectLater(repository.load(), deletionFailed);
+    await expectLater(repository.save(saved), deletionFailed);
+    expect(await Hive.boxExists(boxName), isFalse);
+    expect(legacy.raw, isNotNull);
+
+    legacy.failRemove = false;
+    await repository.deleteAll();
+    expect(legacy.raw, isNull);
+    expect(await const FlutterSecureStorage().read(key: '$boxName.encryption_key'), isNull);
+    expect(await const FlutterSecureStorage().read(key: '$boxName.erasure_pending'), isNull);
+    expect((await repository.load()).tasks, isEmpty);
+    expect(repository.warning, isNull);
+  });
+
+  for (final discard in [false, true]) {
+    test('${discard ? 'Discarded' : 'Failed'} erasure-intent write leaves both data stores untouched and blocks cached access', () async {
+      await repository.close();
+      final secure = FailingErasureSecureStorage();
+      repository = LocalRepository(boxName: boxName, legacy: legacy,
+        secureStorage: secure, initialize: () async => Hive.init(directory.path));
+      legacy.failRemove = true;
+      final saved = await repository.load();
+      final box = Hive.box<dynamic>(boxName);
+      final active = box.get('active');
+      final envelope = box.get('snapshot_$active');
+      final plaintext = legacy.raw;
+      final removals = legacy.removals;
+      secure.failIntentWrite = !discard;
+      secure.discardIntentWrite = discard;
+      final deletionFailed = throwsA(isA<RepositoryException>()
+        .having((error) => error.code, 'code', 'delete_failed'));
+
+      await expectLater(repository.deleteAll(), deletionFailed);
+      await expectLater(repository.load(), deletionFailed);
+      await expectLater(repository.save(saved), deletionFailed);
+      expect(box.isOpen, isTrue);
+      expect(box.get('active'), active);
+      expect(box.get('snapshot_$active'), envelope);
+      expect(legacy.raw, plaintext);
+      expect(legacy.removals, removals);
+      expect(repository.warning, contains('plaintext copy'));
+
+      secure.failIntentWrite = false;
+      secure.discardIntentWrite = false;
+      legacy.failRemove = false;
+      await repository.deleteAll();
+      expect(legacy.raw, isNull);
+      expect((await repository.load()).tasks, isEmpty);
+    });
+  }
+
+  test('Confirmed replacement finishes pending erasure without importing surviving plaintext', () async {
+    legacy.failRemove = true;
+    await repository.load();
+    final deletionFailed = throwsA(isA<RepositoryException>()
+      .having((error) => error.code, 'code', 'delete_failed'));
+    await expectLater(repository.deleteAll(), deletionFailed);
+    await repository.close();
+    repository = LocalRepository(boxName: boxName, legacy: legacy,
+      initialize: () async => Hive.init(directory.path));
+    final restored = StudySnapshot(tasks: [
+      StudyTask(id: 'restored', title: 'Backup task', subject: 'English', due: null, minutes: 20),
+    ]);
+    await expectLater(repository.replace(restored), deletionFailed);
+    expect(await Hive.boxExists(boxName), isFalse);
+    expect(legacy.raw, isNotNull);
+
+    legacy.failRemove = false;
+    await repository.replace(restored);
+    expect((await repository.load()).toJson(), restored.toJson());
+    expect(legacy.raw, isNull);
+    expect(repository.warning, isNull);
+    expect(await const FlutterSecureStorage().read(key: '$boxName.erasure_pending'), isNull);
+    await repository.close();
+    expect((await repository.load()).toJson(), restored.toJson());
+  });
+
+  test('Failure to finalize erasure keeps access blocked until the last marker is removed', () async {
+    await repository.close();
+    final secure = FailingErasureSecureStorage();
+    repository = LocalRepository(boxName: boxName, legacy: legacy,
+      secureStorage: secure, initialize: () async => Hive.init(directory.path));
+    await repository.load();
+    secure.failIntentDelete = true;
+    final deletionFailed = throwsA(isA<RepositoryException>()
+      .having((error) => error.code, 'code', 'delete_failed'));
+    await expectLater(repository.deleteAll(), deletionFailed);
+    expect(await Hive.boxExists(boxName), isFalse);
+    expect(legacy.raw, isNull);
+    expect(await secure.read(key: '$boxName.encryption_key'), isNull);
+    expect(await secure.read(key: '$boxName.erasure_pending'), isNotNull);
+    await repository.close();
+    repository = LocalRepository(boxName: boxName, legacy: legacy,
+      secureStorage: secure, initialize: () async => Hive.init(directory.path));
+    await expectLater(repository.load(), deletionFailed);
+
+    secure.failIntentDelete = false;
+    await repository.deleteAll();
+    expect(await secure.read(key: '$boxName.erasure_pending'), isNull);
+    expect((await repository.load()).tasks, isEmpty);
   });
 
   test('Snapshot validation rejects impossible dates, cycles, duplicate ids, and secrets', () {

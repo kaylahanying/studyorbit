@@ -94,7 +94,7 @@ class _BackupControlsState extends State<BackupControls> {
         if (mounted) setState(() => message = 'Backup restored.');
       }
     } catch (e) {
-      if (mounted) setState(() => message = 'Backup failed. Your existing library is unchanged. $e');
+      if (mounted) setState(() => message = 'Backup failed. ${exporting ? 'Export did not complete.' : 'Restoration did not complete. Check the library status before editing.'} $e');
     } finally { if (mounted) setState(() => working = false); }
   }
 
