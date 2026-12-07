@@ -22,6 +22,7 @@ void main() {
 
   Future<void> tapText(WidgetTester tester, String text) async {
     await tester.ensureVisible(find.text(text).first);
+    await tester.pump();
     await tester.tap(find.text(text).first);
     // Consent/password dialogs intentionally keep an indeterminate progress
     // indicator active. Advance the route transition, not all app animations.
@@ -84,16 +85,172 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('Bare review asks clarification and retries with the original text', (tester) async {
+    size(tester);
+    final gateway = FakeHostedGateway();
+    gateway.respond = (operation, input) => {
+      'tasks': [wireTask(title: 'Math review', kind: 'revision',
+          sourceQuote: 'Math review for 30 minutes')], 'questions': <String>[],
+    };
+    final store = await controller(gateway: gateway);
+    await openCapture(tester, store);
+    final input = find.widgetWithText(TextField, 'Study tasks / Recognized text');
+    await tester.enterText(input, 'review');
+    await tapText(tester, 'Extract tasks with AI');
+    await tapText(tester, 'Share text once');
+    expect(find.text('A little more detail is needed'), findsOneWidget);
+    expect(gateway.requests, isEmpty);
+    expect(tester.widget<TextField>(input).controller!.text, 'review');
+    expect(store.drafts, isEmpty);
+    expect(store.tasks, isEmpty);
+    await tester.enterText(find.widgetWithText(TextField, 'Your clarification'),
+        'Math review for 30 minutes');
+    await tapText(tester, 'Extract tasks with AI');
+    await tapText(tester, 'Share text once');
+    expect(find.text('Review your task drafts'), findsOneWidget);
+    expect(gateway.requests.single['input']['sourceText'],
+        'review\nClarification: Math review for 30 minutes');
+    expect(store.evidence.last.text, 'review\nClarification: Math review for 30 minutes');
+    expect(store.drafts.single.kind, TaskKind.review);
+    expect(store.tasks, isEmpty);
+  });
+
+  testWidgets('Local bare review keeps input and asks for details without upload', (tester) async {
+    size(tester);
+    final gateway = FakeHostedGateway();
+    final store = await controller(gateway: gateway);
+    await openCapture(tester, store);
+    await tester.enterText(find.byType(TextField), 'review');
+    await tapText(tester, 'Create basic drafts locally');
+    expect(find.text('A little more detail is needed'), findsOneWidget);
+    expect(tester.widget<TextField>(find.widgetWithText(TextField,
+        'Study tasks / Recognized text')).controller!.text, 'review');
+    expect(store.drafts, isEmpty);
+    expect(gateway.requests, isEmpty);
+  });
+
+  testWidgets('Tomorrow evening and future exam appear only on their calendar days', (tester) async {
+    size(tester);
+    final store = await controller();
+    final tomorrow = calendarDayAfter(DateTime.now());
+    final examDay = calendarDayAfter(tomorrow);
+    await store.add([
+      StudyTask(id: 'evening', title: 'Evening math review', subject: 'Math',
+        kind: TaskKind.review, due: null, minutes: 30, scheduledFor: tomorrow,
+        windowStartMinute: 1080, windowEndMinute: 1260),
+      StudyTask(id: 'exam', title: 'Future physics exam', subject: 'Physics',
+        kind: TaskKind.exam, due: examDay, minutes: 30),
+    ]);
+    await tester.pumpWidget(StudyOrbitApp(store: store));
+    await tapText(tester, 'Calendar');
+    expect(find.text('Evening math review'), findsNothing);
+    expect(find.text('Future physics exam'), findsNothing);
+    Future<void> select(DateTime date) async {
+      // Cross month boundaries through the same controls a student uses.
+      if (date.month != DateTime.now().month || date.year != DateTime.now().year) {
+        await tester.tap(find.byTooltip('Next month'));
+        await tester.pump();
+      }
+      final day = find.byKey(ValueKey('calendar-${calendarDateKey(date)}'));
+      await tester.ensureVisible(day);
+      await tester.tap(day);
+      await tester.pump();
+    }
+    await select(tomorrow);
+    expect(find.text('Evening math review'), findsOneWidget);
+    expect(find.textContaining('18:00–21:00'), findsOneWidget);
+    expect(find.text('Future physics exam'), findsNothing);
+    if (examDay.month == tomorrow.month) {
+      final day = find.byKey(ValueKey('calendar-${calendarDateKey(examDay)}'));
+      await tester.ensureVisible(day); await tester.tap(day); await tester.pump();
+    } else {
+      await select(examDay);
+    }
+    expect(find.text('Future physics exam'), findsOneWidget);
+    expect(find.textContaining('Exam event · ${calendarDateKey(examDay)}'), findsOneWidget);
+    expect(find.text('Focus'), findsNothing);
+    expect(find.byType(Checkbox), findsNothing);
+    expect(store.tasks.last.done, isFalse);
+    expect(store.tasks.last.spentSeconds, 0);
+  });
+
+  testWidgets('Saved move is reviewed then replaces the same task without duplicating it', (tester) async {
+    size(tester);
+    final now = dayOnly(DateTime.now());
+    final tomorrow = calendarDayAfter(now);
+    final original = StudyTask(id: 'existing-review', title: 'Math review',
+      subject: 'Math', kind: TaskKind.review, due: null, scheduledFor: now,
+      minutes: 45, remainingSeconds: 1800, spentSeconds: 900);
+    final draft = original.copyWith(id: 'move-draft', scheduledFor: tomorrow,
+      windowStartMinute: 1080, windowEndMinute: 1260,
+      editTargetId: original.id, editBaseHash: await taskEditHash(original));
+    final repository = MemoryStudyRepository(initial: StudySnapshot(
+      tasks: [original], drafts: [draft]));
+    final store = await controller(repository: repository);
+    await tester.pumpWidget(StudyOrbitApp(store: store));
+    await tapText(tester, '1 saved drafts to review');
+    expect(find.textContaining('Update existing: Math review'), findsOneWidget);
+    expect(find.textContaining('Study on ${calendarDateKey(tomorrow)} · 18:00–21:00'), findsOneWidget);
+    expect(store.tasks.single.scheduledFor, now);
+    final draftTitle = find.descendant(of: find.byType(CapturePage), matching: find.text('Math review'));
+    await tester.ensureVisible(draftTitle);
+    await tester.pump();
+    await tester.tap(draftTitle);
+    await tester.pumpAndSettle();
+    expect(find.byType(TaskEditor), findsOneWidget);
+    await tester.enterText(find.widgetWithText(TextFormField, 'Study window end'), '20:00');
+    await tester.enterText(find.widgetWithText(TextFormField, 'Source requirement'),
+        'Move Math review to tomorrow evening');
+    await tapText(tester, 'Save changes');
+    expect(store.drafts.single.editTargetId, original.id);
+    expect(store.drafts.single.editBaseHash, draft.editBaseHash);
+    expect(store.drafts.single.scheduledFor, tomorrow);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    final restored = await controller(repository: repository);
+    expect(restored.drafts.single.sourceQuote, 'Move Math review to tomorrow evening');
+    expect(restored.drafts.single.windowEndMinute, 1200);
+    await tester.pumpWidget(StudyOrbitApp(key: UniqueKey(), store: restored));
+    await tapText(tester, '1 saved drafts to review');
+    expect(find.textContaining('18:00–20:00'), findsOneWidget);
+    await tapText(tester, 'I checked the source, deadlines and time estimates');
+    await tapText(tester, 'Confirm and add 1 task');
+    expect(restored.tasks, hasLength(1));
+    expect(restored.tasks.single.id, original.id);
+    expect(restored.tasks.single.scheduledFor, tomorrow);
+    expect(restored.tasks.single.spentSeconds, 900);
+    expect(restored.tasks.single.remainingSeconds, 1800);
+    expect(restored.tasks.single.minutes, 45);
+    expect(restored.tasks.single.editTargetId, isEmpty);
+    expect(restored.drafts, isEmpty);
+    final reopened = await controller(repository: repository);
+    expect(reopened.tasks.single.windowStartMinute, 1080);
+    expect(reopened.tasks.single.windowEndMinute, 1200);
+  });
+
+  testWidgets('Every expanded occurrence remains reviewable and confirms without truncation', (tester) async {
+    size(tester);
+    final start = calendarDayAfter(DateTime.now());
+    final drafts = List.generate(35, (index) => StudyTask(id: 'weekly-$index',
+      title: 'Weekly review ${index + 1}', subject: 'Math', kind: TaskKind.review,
+      due: null, minutes: 20, scheduledFor: calendarDayAfter(start, index * 7)));
+    final repository = MemoryStudyRepository(initial: StudySnapshot(drafts: drafts));
+    final store = await controller(repository: repository);
+    await tester.pumpWidget(StudyOrbitApp(store: store));
+    await tapText(tester, '35 saved drafts to review');
+    await tapText(tester, 'Next drafts');
+    expect(find.text('Weekly review 35'), findsOneWidget);
+    await tapText(tester, 'I checked the source, deadlines and time estimates');
+    await tapText(tester, 'Confirm and add 35 tasks');
+    expect(store.tasks, hasLength(35));
+    expect(store.tasks.last.scheduledFor, calendarDayAfter(start, 34 * 7));
+    expect(store.drafts, isEmpty);
+  });
+
   testWidgets('Every extraction asks named-provider consent and cancellation sends nothing', (tester) async {
     size(tester);
     final gateway = FakeHostedGateway();
-    gateway.respond = (operation, input) => {'tasks': [
-      {'title': 'Math exercises', 'subject': 'Math', 'kind': 'homework',
-        'origin': 'assigned', 'minutes': 30, 'difficulty': 2,
-        'dueAt': null, 'dueTimeKnown': false,
-        'sourceQuote': 'Math exercises', 'reason': 'Explicit requirement',
-        'steps': <String>[], 'evidenceCaptureId': '', 'basis': '', 'basisValue': ''},
-    ]};
+    gateway.respond = (operation, input) => {'tasks': [wireTask()], 'questions': <String>[]};
     final store = await controller(gateway: gateway);
     await openCapture(tester, store);
     await tester.enterText(find.byType(TextField), 'Math exercises');

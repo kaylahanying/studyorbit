@@ -32,6 +32,7 @@ class _FocusPageState extends State<FocusPage> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    if (widget.task.kind == TaskKind.exam) return;
     timer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted) return;
       if (running && left == 0) {
@@ -132,7 +133,12 @@ class _FocusPageState extends State<FocusPage> with WidgetsBindingObserver {
   }
 
   @override
-  Widget build(BuildContext context) => PopScope(
+  Widget build(BuildContext context) => widget.task.kind == TaskKind.exam
+      ? Scaffold(appBar: AppBar(title: const Text('Exam event')),
+          body: SafeArea(child: Padding(padding: const EdgeInsets.all(24),
+            child: Text('${widget.task.title}\n${_studyScheduleLabel(widget.task)}\n'
+                'Exam events do not record study time.'))))
+      : PopScope(
     canPop: false,
     onPopInvokedWithResult: (didPop, result) { if (!didPop && !leaving) unawaited(leave()); },
     child: Scaffold(

@@ -380,4 +380,147 @@ void main() {
     expect(reopened.evidence.last.id, 'new');
     expect(reopened.tasks.single.sourceQuote, 'Source 0');
   });
+
+  test('Signed confirmation moves the original identity and retains actual focus and remaining work', () async {
+    await controller.add([task('original').copyWith(scheduledFor: calendarDayAfter(day))]);
+    await controller.recordFocus(recordId: 'studied', taskId: 'original', seconds: 61,
+      startedAt: day, endedAt: day.add(const Duration(seconds: 61)));
+    final original = controller.tasks.single;
+    final edit = original.copyWith(id: 'move-draft', scheduledFor: calendarDayAfter(day, 4),
+      windowStartMinute: 1140, windowEndMinute: 1200,
+      editTargetId: original.id, editBaseHash: await taskEditHash(original),
+      spentSeconds: 0, remainingSeconds: 1800);
+    await controller.saveDrafts([edit, task('unselected')]);
+    await controller.add([edit]);
+    final moved = controller.tasks.single;
+    expect(moved.id, 'original');
+    expect(moved.minutes, 30);
+    expect(moved.spentSeconds, 61);
+    expect(moved.remainingSeconds, 1739);
+    expect(moved.scheduledFor, calendarDayAfter(day, 4));
+    expect(moved.windowStartMinute, 1140);
+    expect(moved.editTargetId, isEmpty);
+    expect(moved.editBaseHash, isEmpty);
+    expect(controller.drafts.single.id, 'unselected');
+    expect(controller.focusRecords.single.taskId, moved.id);
+    final reopened = StudyController(repository: repository, gateway: gateway);
+    addTearDown(reopened.dispose);
+    await reopened.load();
+    expect(reopened.tasks.single.toJson(), moved.toJson());
+  });
+
+  test('Explicit changed duration updates estimate without resetting actual focus', () async {
+    await controller.add([task('original')]);
+    await controller.recordFocus(recordId: 'studied', taskId: 'original', seconds: 61,
+      startedAt: day, endedAt: day.add(const Duration(seconds: 61)));
+    final original = controller.tasks.single;
+    await controller.add([original.copyWith(id: 'resize', minutes: 1,
+      editTargetId: original.id, editBaseHash: await taskEditHash(original))]);
+    expect(controller.tasks.single.id, original.id);
+    expect(controller.tasks.single.minutes, 1);
+    expect(controller.tasks.single.spentSeconds, 61);
+    expect(controller.tasks.single.remainingSeconds, 0);
+    expect(controller.tasks.single.done, isFalse);
+  });
+
+  for (final change in ['focus', 'edit', 'delete']) {
+    test('Stale signed confirmation after $change rejects the entire mixed batch', () async {
+      await controller.add([task('original')]);
+      final original = controller.tasks.single;
+      final edit = original.copyWith(id: 'edit-draft', title: 'Moved',
+        editTargetId: original.id, editBaseHash: await taskEditHash(original));
+      await controller.saveDrafts([edit, task('new')]);
+      if (change == 'focus') {
+        await controller.recordFocus(recordId: 'later-focus', taskId: original.id,
+          seconds: 1, startedAt: day, endedAt: day.add(const Duration(seconds: 1)));
+      } else if (change == 'edit') {
+        await controller.saveTask(original.copyWith(windowStartMinute: 960, windowEndMinute: 1020));
+      } else {
+        await controller.deleteTask(original);
+      }
+      final before = controller.snapshot;
+      final writes = repository.writes;
+      await expectLater(controller.add([task('new'), edit]),
+        throwsA(isA<RepositoryException>().having((error) => error.code, 'code', 'edit_stale')));
+      expect(identical(controller.snapshot, before), isTrue);
+      expect(repository.writes, writes);
+      expect(controller.drafts.map((draft) => draft.id), ['edit-draft', 'new']);
+    });
+  }
+
+  test('Concurrent signed edits validate after preceding commit and cannot duplicate a target', () async {
+    await controller.add([task('original')]);
+    final original = controller.tasks.single;
+    final signature = await taskEditHash(original);
+    StudyTask edit(String id) => original.copyWith(id: id, title: id,
+      editTargetId: original.id, editBaseHash: signature);
+    await expectLater(controller.add([edit('one'), edit('two')]),
+      throwsA(isA<RepositoryException>()));
+    expect(controller.tasks.single.title, 'original');
+    final first = controller.add([edit('one')]);
+    final second = expectLater(controller.add([edit('two')]),
+      throwsA(isA<RepositoryException>().having((error) => error.code, 'code', 'edit_stale')));
+    await first;
+    await second;
+    expect(controller.tasks.single.id, 'original');
+    expect(controller.tasks.single.title, 'one');
+  });
+
+  test('Failed signed edit persistence leaves original and draft available for retry', () async {
+    await controller.add([task('original')]);
+    final original = controller.tasks.single;
+    final edit = original.copyWith(id: 'edit', scheduledFor: calendarDayAfter(day),
+      editTargetId: original.id, editBaseHash: await taskEditHash(original));
+    await controller.saveDrafts([edit]);
+    final before = controller.snapshot;
+    repository.failSave = true;
+    await expectLater(controller.add([edit]), throwsA(isA<RepositoryException>()));
+    expect(identical(controller.snapshot, before), isTrue);
+    expect(controller.tasks.single.scheduledFor, isNull);
+    expect(controller.drafts.single.id, 'edit');
+    repository.failSave = false;
+    await controller.add([edit]);
+    expect(controller.tasks.single.scheduledFor, calendarDayAfter(day));
+    expect(controller.drafts, isEmpty);
+  });
+
+  test('Calendar events cannot consume actual focus and are excluded from plan advice', () async {
+    await controller.add([
+      task('exam').copyWith(kind: TaskKind.exam, due: calendarDayAfter(day)),
+      task('tomorrow').copyWith(scheduledFor: calendarDayAfter(day)),
+      task('expired').copyWith(windowStartMinute: 600, windowEndMinute: 660),
+      task('dinner').copyWith(windowStartMinute: 1080, windowEndMinute: 1110),
+      task('study'),
+    ]);
+    final before = controller.snapshot;
+    await expectLater(controller.recordFocus(recordId: 'event-focus', taskId: 'exam',
+      seconds: 60, startedAt: day, endedAt: day.add(const Duration(minutes: 1))),
+      throwsA(isA<RepositoryException>().having((error) => error.code, 'code', 'event_focus')));
+    expect(identical(controller.snapshot, before), isTrue);
+    expect(controller.focusRecords, isEmpty);
+    for (final id in ['exam', 'tomorrow', 'expired', 'dinner']) {
+      await expectLater(controller.applyAdvice(day, PlanAdvice(order: [id],
+        dependencies: {}, reasons: {}, suggestions: []), basedOn: controller.snapshot),
+        throwsA(isA<RepositoryException>()));
+    }
+    await controller.applyAdvice(day, PlanAdvice(order: ['study'],
+      dependencies: {}, reasons: {}, suggestions: []), basedOn: controller.snapshot);
+    expect(controller.tasks.first.spentSeconds, 0);
+    expect(controller.planFor(day).blocks.where((block) => block.taskId != null)
+      .map((block) => block.taskId), ['study']);
+  });
+
+  test('Dated recurring suggestions remain separate occurrences instead of title duplicates', () async {
+    final first = task('week-1').copyWith(title: 'Weekly review',
+      scheduledFor: day, windowStartMinute: 1140, windowEndMinute: 1200);
+    final second = first.copyWith(id: 'week-2', scheduledFor: calendarDayAfter(day, 7));
+    await controller.applyAdvice(day, PlanAdvice(order: [], dependencies: {},
+      reasons: {}, suggestions: [first, second]), basedOn: controller.snapshot);
+    expect(controller.drafts.map((draft) => draft.id), ['week-1', 'week-2']);
+    await controller.add(controller.drafts);
+    expect(controller.planFor(day).blocks.where((block) => block.taskId != null)
+      .map((block) => block.taskId), ['week-1']);
+    expect(controller.planFor(calendarDayAfter(day, 7)).blocks
+      .where((block) => block.taskId != null).map((block) => block.taskId), ['week-2']);
+  });
 }

@@ -7,7 +7,14 @@ const _unchanged = Object();
 
 StudyTask _snapshotTask(dynamic value) {
   final json = jsonObject(value);
-  jsonFields(json, StudyTask.jsonFieldNames, required: StudyTask.jsonFieldNames);
+  // New calendar/edit fields are optional in already-encrypted version 2 data.
+  const requiredFields = {
+    'id', 'title', 'subject', 'due', 'minutes', 'kind', 'difficulty',
+    'weak', 'done', 'spentSeconds', 'remainingSeconds', 'steps',
+    'deferredUntil', 'sourceCaptureId', 'sourceQuote', 'reason',
+    'suggested', 'dueTimeKnown',
+  };
+  jsonFields(json, StudyTask.jsonFieldNames, required: requiredFields);
   return StudyTask.fromJson(json);
 }
 
@@ -114,6 +121,9 @@ class PlanAdvice {
     final suggestions = jsonList(j['suggestions'], max: 200)
         .map(_snapshotTask).toList();
     uniqueIds(suggestions.map((task) => task.id));
+    if (suggestions.any((task) => task.editTargetId.isNotEmpty)) {
+      throw const FormatException('Planning suggestions cannot edit confirmed tasks.');
+    }
     return PlanAdvice(order: order, dependencies: dependencies,
       reasons: rawReasons.map((id, reason) => MapEntry(
         jsonString(id, max: 200), jsonString(reason, max: 4000))),
@@ -173,8 +183,9 @@ class StudySnapshot {
     final confirmed = tasks('tasks');
     final drafts = tasks('drafts');
     uniqueIds([...confirmed, ...drafts].map((task) => task.id));
-    if (confirmed.any((task) => task.suggested)) {
-      throw const FormatException('Unconfirmed suggestions cannot be saved as tasks.');
+    if (confirmed.any((task) => task.suggested ||
+        task.editTargetId.isNotEmpty || task.editBaseHash.isNotEmpty)) {
+      throw const FormatException('Unconfirmed suggestions or edits cannot be saved as tasks.');
     }
     final subjects = jsonStrings(j['tomorrowSubjects'], max: 100, textMax: 100);
     uniqueIds(subjects);

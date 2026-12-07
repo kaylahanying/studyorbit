@@ -49,17 +49,29 @@ const date = value => {
       calendar.getUTCDate() !== Number(match[3])) reject();
   return value;
 };
+const localDay = value => {
+  date(value);
+  if (!/^20\d\d-\d\d-\d\d$/u.test(value)) reject();
+  return value;
+};
+const windowFields = value => {
+  if ((value.windowStartMinute === null) !== (value.windowEndMinute === null) ||
+      (value.windowStartMinute !== null && value.windowStartMinute >= value.windowEndMinute)) reject();
+  return value;
+};
 const id = text(200);
-const task = value => object(value, {
+const task = value => windowFields(object(value, {
   id, title: text(240), subject: text(120),
   kind: enumeration(['homework', 'revision', 'preparation', 'exam']),
   stage: enumeration(['ready', 'deferred', 'done']),
   minutes: integer(0, 100000), remainingSeconds: integer(0, 6000000),
   spentSeconds: integer(0, 1000000000), difficulty: integer(1, 3), weak: boolean,
   dueAt: nullable(date), dueTimeKnown: boolean, deferUntil: nullable(date),
+  scheduledFor: nullable(localDay),
+  windowStartMinute: nullable(integer(0, 1439)), windowEndMinute: nullable(integer(1, 1440)),
   sourceCaptureId: text(200, true), sourceQuote: text(4000, true), reason: text(1000, true),
   steps: list(100, value => object(value, { id, title: text(240) })),
-});
+}));
 const context = value => object(value, {
   preferences: value => object(value, {
     energy: enumeration(['low', 'steady', 'high']), focusMinutes: integer(1, 120),
@@ -119,13 +131,65 @@ export function validateAiRequest(value) {
     const distance = (Date.parse(`${input.day}T00:00:00Z`) -
       Date.parse(`${input.now.slice(0, 10)}T00:00:00Z`)) / 86400000;
     if (distance < 0 || distance > 30) reject();
-    const eligible = new Set(tasks.filter(task => task.stage !== 'done' &&
-      task.remainingSeconds > 0 && (task.deferUntil === null ||
-        task.deferUntil.slice(0, 10) <= input.day)).map(task => task.id));
+    const minute = input.day === input.now.slice(0, 10)
+      ? Math.max(960, Number(input.now.slice(11, 13)) * 60 + Number(input.now.slice(14, 16))) : 960;
+    const eligible = new Set(tasks.filter(task => task.kind !== 'exam' && task.stage !== 'done' &&
+      task.remainingSeconds > 0 && (task.scheduledFor === null || task.scheduledFor === input.day) &&
+      (task.windowStartMinute === null || task.windowStartMinute < 1240) &&
+      (task.windowEndMinute === null || task.windowEndMinute > minute) &&
+      (task.deferUntil === null || task.deferUntil.slice(0, 10) <= input.day)).map(task => task.id));
     if (new Set(input.eligibleTaskIds).size !== input.eligibleTaskIds.length ||
         input.eligibleTaskIds.some(id => !eligible.has(id))) reject();
   }
   return { operation, input };
+}
+
+const wireTask = value => {
+  const result = windowFields(object(value, {
+    title: text(240), subject: text(120), kind: enumeration(['homework', 'revision', 'preparation', 'exam']),
+    origin: enumeration(['assigned', 'suggested']), minutes: nullable(integer(0, 240)), difficulty: integer(1, 3),
+    dueAt: nullable(date), dueTimeKnown: boolean, scheduledFor: nullable(localDay),
+    windowStartMinute: nullable(integer(0, 1439)), windowEndMinute: nullable(integer(1, 1440)),
+    editTargetId: text(200, true), repeatEveryDays: nullable(integer(1, 365)), repeatUntil: nullable(localDay),
+    sourceQuote: text(4000, true), reason: text(1000), steps: list(12, text(240)),
+    evidenceCaptureId: text(200, true), basis: text(40, true), basisValue: text(240, true),
+  }));
+  if (result.kind === 'exam' && result.minutes === null) result.minutes = 0;
+  if (result.kind !== 'exam' && (result.minutes === null || result.minutes < 5)) reject();
+  if (result.dueAt !== null && !/^20\d\d-\d\d-\d\d(?:T(?:[01]\d|2[0-3]):[0-5]\d(?::00(?:\.0{1,6})?)?)?$/u.test(result.dueAt)) reject();
+  if (result.dueTimeKnown && (result.dueAt === null || !result.dueAt.includes('T'))) reject();
+  if (!result.dueTimeKnown && result.dueAt !== null && /T(?!00:00(?::00(?:\.0{1,6})?)?$)/u.test(result.dueAt)) reject();
+  if ((result.repeatEveryDays === null) !== (result.repeatUntil === null)) reject();
+  if (result.kind === 'exam' && (result.origin !== 'assigned' || result.scheduledFor !== null ||
+      result.windowStartMinute !== null || result.repeatEveryDays !== null)) reject();
+  if (result.origin === 'suggested' && (!['revision', 'preparation'].includes(result.kind) || result.dueAt !== null)) reject();
+  return result;
+};
+
+export function validateAiResult(operation, value) {
+  if (operation === 'extract') {
+    const result = object(value, { tasks: list(30, wireTask), questions: list(10, text(500)) });
+    for (const task of result.tasks) {
+      if (!task.sourceQuote.trim() || task.evidenceCaptureId || task.basis || task.basisValue) reject();
+    }
+    return result;
+  }
+  const result = object(value, {
+    order: list(200, id),
+    dependencies: value => {
+      if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length > 200) reject();
+      return Object.fromEntries(Object.entries(value).map(([key, ids]) => [id(key), list(200, id)(ids)]));
+    },
+    reasons: value => {
+      if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length > 200) reject();
+      return Object.fromEntries(Object.entries(value).map(([key, reason]) => [id(key), text(1000)(reason)]));
+    },
+    suggestions: list(12, wireTask),
+  });
+  for (const task of result.suggestions) {
+    if (task.origin !== 'suggested' || task.editTargetId || task.repeatEveryDays !== null) reject();
+  }
+  return result;
 }
 
 export function parseJson(text) {

@@ -7,6 +7,19 @@ import 'package:studyorbit/domain/study_state.dart';
 import 'package:studyorbit/services/hosted_ai.dart';
 import 'package:studyorbit/services/study_controller.dart';
 
+Map<String, dynamic> wireTask({String title = 'Math exercises',
+    String subject = 'Math', String kind = 'homework', String? sourceQuote,
+    String? scheduledFor, int? windowStartMinute, int? windowEndMinute,
+    String editTargetId = ''}) => {
+  'title': title, 'subject': subject, 'kind': kind, 'origin': 'assigned',
+  'minutes': 30, 'difficulty': 2, 'dueAt': null, 'dueTimeKnown': false,
+  'sourceQuote': sourceQuote ?? title, 'reason': 'Explicit requirement',
+  'steps': <String>[], 'evidenceCaptureId': '', 'basis': '', 'basisValue': '',
+  'scheduledFor': scheduledFor, 'windowStartMinute': windowStartMinute,
+  'windowEndMinute': windowEndMinute, 'editTargetId': editTargetId,
+  'repeatEveryDays': null, 'repeatUntil': null,
+};
+
 class MemoryStudyRepository extends LocalRepository {
   MemoryStudyRepository({StudySnapshot? initial}) : value = initial ?? StudySnapshot();
   StudySnapshot value;
@@ -57,7 +70,7 @@ class FakeHostedGateway extends HostedAiGateway {
         : operation == 'plan'
             ? {'order': <String>[], 'dependencies': <String, dynamic>{},
                 'reasons': <String, dynamic>{}, 'suggestions': <dynamic>[]}
-            : {'tasks': <dynamic>[]};
+            : {'tasks': <dynamic>[], 'questions': <String>[]};
     return {'choices': [
       {'finish_reason': 'stop', 'message': {'content': jsonEncode(content)}},
     ]};

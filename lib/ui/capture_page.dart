@@ -14,6 +14,10 @@ class CapturePage extends StatefulWidget {
 class _CapturePageState extends State<CapturePage> {
   late int mode = widget.mode;
   final input = TextEditingController();
+  final clarificationAnswer = TextEditingController();
+  List<String> questions = [];
+  int draftPage = 0;
+  static const draftsPerPage = 30;
   final captureScroll = ScrollController();
   late final client = StudyAiClient(gateway: widget.store.gateway);
   final speech = const MethodChannel('si.studyorbit/offline_speech');
@@ -60,6 +64,7 @@ class _CapturePageState extends State<CapturePage> {
     if (listening) unawaited(_cancelSpeech());
     client.close();
     input.dispose();
+    clarificationAnswer.dispose();
     super.dispose();
   }
 
@@ -150,7 +155,8 @@ class _CapturePageState extends State<CapturePage> {
 
   Future<void> createDrafts({bool basic = false}) async {
     if (busy) return;
-    final text = input.text.trim();
+    final answer = clarificationAnswer.text.trim();
+    final text = [input.text.trim(), if (answer.isNotEmpty) 'Clarification: $answer'].join('\n');
     if (text.isEmpty) { fail('Enter your study tasks first.'); return; }
     setState(() { busy = true; error = null; speechErrorCode = null; });
     try {
@@ -165,8 +171,14 @@ class _CapturePageState extends State<CapturePage> {
       final snapshot = widget.store.snapshot;
       List<StudyTask> result;
       if (basic) {
-        result = parseDrafts(text, DateTime.now()).map((task) => task.copyWith(
-            sourceCaptureId: id, sourceQuote: task.title)).toList();
+        final parsed = parseBasicInput(text, DateTime.now());
+        if (parsed.questions.isNotEmpty) {
+          if (mounted) { setState(() {
+            input.text = text; clarificationAnswer.clear(); questions = parsed.questions;
+          }); }
+          return;
+        }
+        result = parsed.drafts.map((task) => task.copyWith(sourceCaptureId: id)).toList();
       } else {
         if (!mounted || !await approveAiRequest(context, widget.store.gateway, snapshot,
             operation: 'task extraction', text: text)) {
@@ -177,8 +189,17 @@ class _CapturePageState extends State<CapturePage> {
       }
       await widget.store.saveDrafts(result);
       if (!mounted) return;
-      setState(() { drafts = result; reviewed = false; });
+      setState(() {
+        drafts = result; reviewed = false; draftPage = 0;
+        input.text = text; clarificationAnswer.clear(); questions = [];
+      });
       if (captureScroll.hasClients) captureScroll.jumpTo(0);
+    } on ClarificationRequired catch (e) {
+      if (mounted) { setState(() {
+        input.text = text;
+        clarificationAnswer.clear();
+        questions = e.questions;
+      }); }
     } catch (e) {
       fail('Unable to create drafts. Your input is still here; saved source text stays local. $e');
     } finally { if (mounted) setState(() => busy = false); }
@@ -203,7 +224,10 @@ class _CapturePageState extends State<CapturePage> {
     setState(() => busy = true);
     try {
       await widget.store.discardDraft(task.id);
-      if (mounted) setState(() { drafts = drafts!.where((t) => t.id != task.id).toList(); reviewed = false; });
+      if (mounted) { setState(() {
+        drafts = drafts!.where((t) => t.id != task.id).toList(); reviewed = false;
+        draftPage = math.min(draftPage, math.max(0, (drafts!.length - 1) ~/ draftsPerPage));
+      }); }
     } catch (e) { fail('Unable to remove draft. $e'); }
     finally { if (mounted) setState(() => busy = false); }
   }
@@ -220,13 +244,16 @@ class _CapturePageState extends State<CapturePage> {
 
   Widget draftCard(int index) {
     final task = drafts![index];
+    final target = widget.store.tasks.where((t) => t.id == task.editTargetId).firstOrNull;
     final source = widget.store.evidence.where((e) => e.id == task.sourceCaptureId).firstOrNull;
     return Card(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       ListTile(contentPadding: const EdgeInsets.all(14),
         leading: CircleAvatar(backgroundColor: const Color(0xFFEFEDFB),
             child: Text('${index + 1}', style: const TextStyle(color: violet))),
         title: Text(task.title),
-        subtitle: Text('${task.subject} · ${kindName(task.kind)}\n${deadlineLabel(task)} · ${task.minutes} min estimate · ${task.remaining} min remaining'
+        subtitle: Text('${task.subject} · ${kindName(task.kind)}\n${_studyScheduleLabel(task)}'
+            '${task.kind == TaskKind.exam ? '' : '\n${deadlineLabel(task)} · ${task.minutes} min estimate · ${task.remaining} min remaining'}'
+            '${task.editTargetId.isEmpty ? '' : '\nUpdate existing: ${target?.title ?? task.editTargetId}\nPreviously: ${target == null ? 'Target unavailable' : _studyScheduleLabel(target)}'}'
             '${task.suggested ? '\nAI suggestion · not an assignment' : ''}'),
         onTap: busy ? null : () => editDraft(index),
         trailing: IconButton(tooltip: 'Remove draft', onPressed: busy ? null : () => discard(task), icon: const Icon(Icons.close)),
@@ -239,6 +266,15 @@ class _CapturePageState extends State<CapturePage> {
               'Quoted requirement:\n${task.sourceQuote}\n\nSaved source:\n${source?.text ?? 'No source record available'}')),
         ]),
     ]));
+  }
+
+  void editOriginalText() {
+    if (input.text.isEmpty) {
+      final sourceIds = drafts!.map((task) => task.sourceCaptureId).toSet();
+      input.text = widget.store.evidence.where((source) => sourceIds.contains(source.id))
+          .map((source) => source.text).join('\n\n');
+    }
+    setState(() { drafts = null; reviewed = false; });
   }
 
   @override
@@ -295,6 +331,21 @@ class _CapturePageState extends State<CapturePage> {
             TextField(controller: input, enabled: !busy, minLines: 7, maxLines: 14,
               decoration: const InputDecoration(labelText: 'Study tasks / Recognized text', alignLabelWithHint: true,
                 hintText: 'Math exercises due tomorrow, 30 minutes\nPhysics review, 45 minutes')),
+            if (questions.isNotEmpty) ...[
+              const SizedBox(height: 16),
+              Semantics(liveRegion: true, child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  const Text('A little more detail is needed', style: TextStyle(fontWeight: FontWeight.w700)),
+                  for (final question in questions) Padding(
+                    padding: const EdgeInsets.only(top: 8), child: Text(question)),
+                ],
+              )),
+              const SizedBox(height: 12),
+              TextField(controller: clarificationAnswer, enabled: !busy,
+                minLines: 2, maxLines: 6, decoration: const InputDecoration(
+                  labelText: 'Your clarification',
+                  helperText: 'Your answer is added to the original text when you retry.')),
+            ],
             const SizedBox(height: 12),
             SwitchListTile(contentPadding: EdgeInsets.zero, value: feedback,
                 title: const Text('This is marked work / feedback, not new assignments'),
@@ -314,15 +365,24 @@ class _CapturePageState extends State<CapturePage> {
                 label: const Text('Manage saved sources')),
           ] else ...[
             if (drafts!.isEmpty) const Text('No tasks to confirm. Saved evidence remains available to future approved plans.'),
-            for (var i = 0; i < drafts!.length; i++) draftCard(i),
+            for (var i = draftPage * draftsPerPage;
+                i < math.min(drafts!.length, (draftPage + 1) * draftsPerPage); i++) draftCard(i),
+            if (drafts!.length > draftsPerPage) Wrap(spacing: 12, crossAxisAlignment: WrapCrossAlignment.center, children: [
+              Text('${draftPage * draftsPerPage + 1}–${math.min(drafts!.length, (draftPage + 1) * draftsPerPage)} of ${drafts!.length} drafts'),
+              TextButton(onPressed: busy || draftPage == 0 ? null : () => setState(() => draftPage--),
+                child: const Text('Previous drafts')),
+              TextButton(onPressed: busy || (draftPage + 1) * draftsPerPage >= drafts!.length
+                  ? null : () => setState(() => draftPage++), child: const Text('Next drafts')),
+            ]),
             if (drafts!.isNotEmpty) ...[
               CheckboxListTile(contentPadding: EdgeInsets.zero, value: reviewed,
                   title: const Text('I checked the source, deadlines and time estimates'),
+                  subtitle: const Text('Including study dates, time windows, exam events and any changes to existing tasks. Confirm applies every draft.'),
                   onChanged: busy ? null : (v) => setState(() => reviewed = v ?? false)),
               SizedBox(width: double.infinity, child: FilledButton.icon(onPressed: busy || !reviewed ? null : confirmDrafts,
                   icon: const Icon(Icons.check_rounded), label: Text('Confirm and add ${drafts!.length} ${drafts!.length == 1 ? 'task' : 'tasks'}'))),
             ],
-            TextButton.icon(onPressed: busy ? null : () => setState(() { drafts = null; reviewed = false; }),
+            TextButton.icon(onPressed: busy ? null : editOriginalText,
                 icon: const Icon(Icons.arrow_back), label: const Text('Edit original text')),
           ],
           if (busy) const Padding(padding: EdgeInsets.symmetric(vertical: 20), child: LinearProgressIndicator()),

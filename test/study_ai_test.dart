@@ -14,6 +14,8 @@ Map<String, dynamic> generatedTask() => {
   'title': 'Math worksheet', 'subject': 'Math', 'kind': 'homework',
   'origin': 'assigned', 'minutes': 30, 'difficulty': 2,
   'dueAt': '2026-11-16T17:00:00', 'dueTimeKnown': true,
+  'scheduledFor': null, 'windowStartMinute': null, 'windowEndMinute': null,
+  'editTargetId': '', 'repeatEveryDays': null, 'repeatUntil': null,
   'sourceQuote': source, 'reason': 'The source assigns a worksheet.',
   'steps': ['Read the worksheet'], 'evidenceCaptureId': '', 'basis': '', 'basisValue': '',
 };
@@ -58,8 +60,8 @@ StudyAiClient clientFor(Map<String, dynamic> Function(Map<String, dynamic>) resp
   return client;
 }
 Future<List<StudyTask>> extract(StudyAiClient client, {
-  String text = source, bool consent = true, StudySnapshot? context,
-}) => client.extractTasks(text: text, captureId: 'capture', now: now,
+  String text = source, bool consent = true, StudySnapshot? context, DateTime? at,
+}) => client.extractTasks(text: text, captureId: 'capture', now: at ?? now,
   context: context ?? StudySnapshot(), consent: consent);
 Future<PlanAdvice> plan(StudyAiClient client, StudySnapshot context, {DateTime? day}) =>
   client.advisePlan(context: context, day: day ?? now, now: now, consent: true);
@@ -72,17 +74,21 @@ StudyTask localTask(String id, {int remainingSeconds = 900, bool done = false, D
 void main() {
   test('consent prevents even session traffic and closed client cannot send', () async {
     var calls = 0;
-    final client = clientFor((_) => {'tasks': []}, inspect: (_) => calls++);
+    final client = clientFor((_) => {'tasks': [], 'questions': []}, inspect: (_) => calls++);
     await expectLater(extract(client, consent: false),
+      throwsA(isA<AiException>().having((e) => e.code, 'code', 'consent')));
+    await expectLater(extract(client, text: 'Review before the next test.', consent: false),
       throwsA(isA<AiException>().having((e) => e.code, 'code', 'consent')));
     expect(calls, 0);
     client.close();
     await expectLater(extract(client), throwsA(isA<AiException>().having((e) => e.code, 'code', 'closed')));
+    await expectLater(extract(client, text: '复习'),
+      throwsA(isA<AiException>().having((e) => e.code, 'code', 'closed')));
     expect(calls, 0);
   });
 
   test('grounded extraction returns reviewable immutable task with precise deadline', () async {
-    final client = clientFor((_) => {'tasks': [generatedTask()]});
+    final client = clientFor((_) => {'tasks': [generatedTask()], 'questions': []});
     final tasks = await extract(client);
     expect(tasks.single.done, isFalse);
     expect(tasks.single.suggested, isFalse);
@@ -93,8 +99,76 @@ void main() {
     expect(tasks.single.sourceQuote, source);
   });
 
+  test('current extraction source is not duplicated as historical plan evidence', () async {
+    final client = clientFor((body) {
+      final input = body['input'];
+      expect(input['sourceText'], source);
+      expect((input['context']['recentTextEvidence'] as List).map((item) => item['id']), ['earlier-feedback']);
+      return {'tasks': [generatedTask()], 'questions': []};
+    });
+    final result = await extract(client, context: StudySnapshot(evidence: [
+      TextEvidence(id: 'capture', text: source, createdAt: now),
+      TextEvidence(id: 'earlier-identical-retry', text: source, createdAt: DateTime(2026, 11, 14)),
+      TextEvidence(id: 'earlier-feedback', text: 'Revisit fractions.', createdAt: DateTime(2026, 11, 14), feedback: true),
+    ]));
+    expect(result.single.sourceCaptureId, 'capture');
+    expect(result.single.due, DateTime(2026, 11, 16, 17));
+  });
+
+  test('unknown exam duration stays zero while study durations remain required', () async {
+    const text = 'Math exam tomorrow.';
+    final value = generatedTask()..addAll({
+      'kind': 'exam', 'sourceQuote': text, 'dueAt': '2026-11-16',
+      'dueTimeKnown': false, 'minutes': null,
+    });
+    final client = clientFor((_) => {'tasks': [value], 'questions': []});
+    final event = (await extract(client, text: text)).single;
+    expect(event.minutes, 0);
+    expect(event.remainingSeconds, 0);
+    expect(StudyTask.fromJson(event.toJson()).minutes, 0);
+    for (final minutes in [null, 0]) {
+      final invalid = generatedTask()..['minutes'] = minutes;
+      await expectLater(extract(clientFor((_) => {'tasks': [invalid], 'questions': []})), responseError);
+    }
+  });
+
+  test('explicit clarification binds one vague review to its answered subject and study time', () async {
+    const text = '复习\nClarification: 数学，明天晚上半小时';
+    final value = generatedTask()..addAll({
+      'title': '复习数学', 'subject': 'Math', 'kind': 'revision',
+      'sourceQuote': '复习', 'dueAt': null, 'dueTimeKnown': false,
+      'scheduledFor': '2026-11-16', 'windowStartMinute': 1080, 'windowEndMinute': 1320,
+      'minutes': 45,
+    });
+    final client = clientFor((_) => {'tasks': [value], 'questions': []});
+    final task = (await extract(client, text: text)).single;
+    expect(task.kind, TaskKind.review);
+    expect(task.subject, 'Math');
+    expect(task.scheduledFor, DateTime(2026, 11, 16));
+    expect(task.windowStartMinute, 1080);
+    expect(task.windowEndMinute, 1320);
+    expect(task.minutes, 30);
+    expect(task.due, isNull);
+    expect(task.sourceQuote, text);
+  });
+
+  for (final fixture in [
+    ('复习\nClarification: 数学，明天晚上半小时', 'Physics'),
+    ('复习数学，复习物理\nClarification: 数学，明天晚上半小时', 'Math'),
+    ('复习\nClarification: 数学，历史考试明天', 'Math'),
+  ]) {
+    test('clarification cannot lend another task or subject a date: ${fixture.$1}', () async {
+      final value = generatedTask()..addAll({
+        'kind': 'revision', 'subject': fixture.$2, 'sourceQuote': '复习',
+        'dueAt': null, 'dueTimeKnown': false, 'scheduledFor': '2026-11-16',
+      });
+      final client = clientFor((_) => {'tasks': [value], 'questions': []});
+      await expectLater(extract(client, text: fixture.$1), responseError);
+    });
+  }
+
   test('completed feedback may correctly produce no new assigned work', () async {
-    final client = clientFor((_) => {'tasks': []});
+    final client = clientFor((_) => {'tasks': [], 'questions': []});
     expect(await extract(client, text: 'Graded worksheet returned. All assigned work completed.'), isEmpty);
   });
 
@@ -111,13 +185,13 @@ void main() {
         case 'timezone': task['dueAt'] = '2026-11-16T17:00:00Z';
         case 'nonzeroSeconds': task['dueAt'] = '2026-11-16T17:00:23';
       }
-      final client = clientFor((_) => {'tasks': [generatedTask(), task]});
+      final client = clientFor((_) => {'tasks': [generatedTask(), task], 'questions': []});
       await expectLater(extract(client), responseError);
     });
   }
 
   test('partial provider completion is never accepted', () async {
-    final client = clientFor((_) => {'tasks': [generatedTask()]}, finish: 'length');
+    final client = clientFor((_) => {'tasks': [generatedTask()], 'questions': []}, finish: 'length');
     await expectLater(extract(client), responseError);
   });
 
@@ -134,17 +208,17 @@ void main() {
       final task = generatedTask()..addAll({
         'sourceQuote': fixture.$1, 'dueAt': fixture.$2, 'dueTimeKnown': fixture.$3,
       });
-      final client = clientFor((_) => {'tasks': [task]});
+      final client = clientFor((_) => {'tasks': [task], 'questions': []});
       final result = (await extract(client, text: fixture.$1)).single;
       expect(result.due, DateTime.parse(fixture.$2));
       expect(result.dueTimeKnown, fixture.$3);
     });
   }
-  for (final text in ['Worksheet questions 11/16.', 'Assigned today, worksheet due tomorrow at 17:00.',
+  for (final text in ['Worksheet questions 11/16.',
     'Worksheet due tomorrow at 17:00 or 18:00.']) {
     test('ambiguous dates and question fractions cannot ground a chosen deadline: $text', () async {
       final task = generatedTask()..['sourceQuote'] = text;
-      final client = clientFor((_) => {'tasks': [task]});
+      final client = clientFor((_) => {'tasks': [task], 'questions': []});
       await expectLater(extract(client, text: text), responseError);
     });
   }
@@ -159,14 +233,14 @@ void main() {
         'dueAt': '2026-11-16',
         'dueTimeKnown': false,
       });
-      final client = clientFor((_) => {'tasks': [task]});
+      final client = clientFor((_) => {'tasks': [task], 'questions': []});
       await expectLater(extract(client, text: quote), responseError);
     }
   });
 
   test('unknown dates remain null, date-only does not invent a clock', () async {
     final task = generatedTask()..addAll({'sourceQuote': 'Read chapter 4.', 'dueAt': null, 'dueTimeKnown': false});
-    final client = clientFor((_) => {'tasks': [task]});
+    final client = clientFor((_) => {'tasks': [task], 'questions': []});
     final result = (await extract(client, text: 'Read chapter 4.')).single;
     expect(result.due, isNull);
     expect(result.dueTimeKnown, isFalse);
@@ -281,7 +355,7 @@ void main() {
   }
 
   test('partial completion never creates drafts', () async {
-    final client = clientFor((_) => {'tasks': [generatedTask()]}, finish: 'length');
+    final client = clientFor((_) => {'tasks': [generatedTask()], 'questions': []}, finish: 'length');
     await expectLater(extract(client), responseError);
   });
 
@@ -298,7 +372,7 @@ void main() {
       final value = generatedTask()..addAll({
         'sourceQuote': entry.key, 'dueAt': entry.value, 'dueTimeKnown': false,
       });
-      final client = clientFor((_) => {'tasks': [value]});
+      final client = clientFor((_) => {'tasks': [value], 'questions': []});
       final result = (await extract(client, text: entry.key)).single;
       expect(result.due, DateTime.parse(entry.value));
       expect(result.dueTimeKnown, isFalse);
@@ -307,19 +381,485 @@ void main() {
 
   for (final entry in <String, String>{
     'Questions 11/16 and 12/16.': '2026-11-16',
-    'Assigned today, due tomorrow at 17:00.': '2026-11-16T17:00:00',
     'Due tomorrow at 17:00 or 18:00.': '2026-11-16T17:00:00',
-    'The worksheet is not due tomorrow.': '2026-11-16',
   }.entries) {
     test('ambiguous or invalid date evidence rejected: ${entry.key}', () async {
       final value = generatedTask()..addAll({
         'sourceQuote': entry.key, 'dueAt': entry.value,
         'dueTimeKnown': entry.value.contains('T'),
       });
-      final client = clientFor((_) => {'tasks': [value]});
+      final client = clientFor((_) => {'tasks': [value], 'questions': []});
       await expectLater(extract(client, text: entry.key), responseError);
     });
   }
+
+  test('grounds the deadline clause without conflating its assignment day', () async {
+    const text = 'Assigned today, worksheet due tomorrow at 17:00.';
+    final value = generatedTask()..['sourceQuote'] = text;
+    final client = clientFor((_) => {'tasks': [value], 'questions': []});
+    expect((await extract(client, text: text)).single.due, DateTime(2026, 11, 16, 17));
+  });
+
+  for (final fixture in [
+    ('30天后数学考试', '数学', '2027-01-05'),
+    ('三十天后数学考试', '数学', '2027-01-05'),
+    ('Math exam in thirty days.', 'Math', '2027-01-05'),
+    ('Math exam in three weeks.', 'Math', '2026-12-27'),
+    ('三周后数学考试', '数学', '2026-12-27'),
+  ]) {
+    test('independent ideal model date guard ${fixture.$1}', () async {
+      final value = generatedTask()..addAll({
+        'title': '${fixture.$2} exam', 'subject': fixture.$2, 'kind': 'exam',
+        'sourceQuote': fixture.$1, 'dueAt': fixture.$3, 'dueTimeKnown': false,
+      });
+      final client = clientFor((_) => {'tasks': [value], 'questions': []});
+      final result = await extract(client, text: fixture.$1, at: DateTime(2026, 12, 6, 16));
+      expect(result.single.due, DateTime.parse(fixture.$3));
+      expect(result.single.kind, TaskKind.exam);
+    });
+  }
+
+  for (final text in ['复习', 'Review before the next test.']) {
+    test('vague review preflight clarifies without provider or session traffic: $text', () async {
+      var calls = 0;
+      final client = clientFor((_) => throw StateError('Provider access denied'),
+        inspect: (_) => calls++);
+      await expectLater(extract(client, text: text),
+        throwsA(isA<ClarificationRequired>().having((error) => error.questions.single, 'question', isNotEmpty)));
+      expect(calls, 0);
+    });
+  }
+
+  test('vague review still validates input before clarification or traffic', () async {
+    var calls = 0;
+    final client = clientFor((_) => throw StateError('Provider access denied'),
+      inspect: (_) => calls++);
+    await expectLater(client.extractTasks(text: '复习', captureId: '', now: now,
+      context: StudySnapshot(), consent: true),
+      throwsA(isA<AiException>().having((error) => error.code, 'code', 'input')));
+    expect(calls, 0);
+  });
+
+  test('an identified context exam keeps review extraction on the provider path', () async {
+    var providerCalls = 0;
+    const text = 'Review before the next test.';
+    final value = generatedTask()..addAll({
+      'title': 'Math review', 'kind': 'revision', 'origin': 'suggested',
+      'sourceQuote': text, 'dueAt': null, 'dueTimeKnown': false,
+    });
+    final client = clientFor((_) {
+      providerCalls++;
+      return {'tasks': [value], 'questions': []};
+    });
+    final exam = StudyTask(id: 'known-exam', title: 'Math exam', subject: 'Math',
+      due: DateTime(2026, 11, 20), kind: TaskKind.exam, minutes: 0);
+    final tasks = await extract(client, text: text, context: StudySnapshot(tasks: [exam]));
+    expect(providerCalls, 1);
+    expect(tasks.single.kind, TaskKind.review);
+  });
+
+  test('provider questions reach the UI without committing partial drafts', () async {
+    final client = clientFor((_) => {'tasks': [generatedTask()], 'questions': ['Which worksheet?']});
+    await expectLater(extract(client), throwsA(isA<ClarificationRequired>()
+      .having((error) => error.questions, 'questions', ['Which worksheet?'])));
+  });
+
+  for (final text in ["I don't need to review math. The exam was yesterday.", '不用复习数学，昨天已经考完了。']) {
+    test('negative and past statements cannot assign work or generate questions: $text', () async {
+      final client = clientFor((_) => {'tasks': [], 'questions': ['Which subject?']});
+      expect(await extract(client, text: text), isEmpty);
+    });
+  }
+
+  for (final text in ['明天晚上复习数学半小时，不是明天考试。',
+    'Review math for half an hour tomorrow evening. This is not an exam.']) {
+    test('work day and evening window do not become a deadline: $text', () async {
+      final value = generatedTask()..addAll({
+        'kind': 'revision', 'sourceQuote': text, 'dueAt': '2026-11-16',
+        'dueTimeKnown': false, 'minutes': 45,
+      });
+      final client = clientFor((_) => {'tasks': [value], 'questions': []});
+      final task = (await extract(client, text: text)).single;
+      expect(task.due, isNull);
+      expect(task.minutes, 30);
+      expect(task.scheduledFor, DateTime(2026, 11, 16));
+      expect(task.windowStartMinute, 1080);
+      expect(task.windowEndMinute, 1320);
+    });
+  }
+
+  for (final day in ['2026-11-15', '2026-11-17']) {
+    test('grounded homework deadline bounds a proposed work day: $day', () async {
+      const text = 'English homework due in three days.';
+      final value = generatedTask()..addAll({
+        'subject': 'English', 'sourceQuote': text, 'dueAt': '2026-11-18', 'dueTimeKnown': false,
+        'scheduledFor': day,
+      });
+      final task = (await extract(clientFor((_) => {'tasks': [value], 'questions': []}), text: text)).single;
+      expect(task.due, DateTime(2026, 11, 18));
+      expect(task.scheduledFor, DateTime.parse(day));
+      expect(task.suggested, isFalse);
+    });
+  }
+
+  test('homework proposed work day cannot cross its grounded deadline or today', () async {
+    const text = 'English homework due in three days.';
+    for (final day in ['2026-11-14', '2026-11-19']) {
+      final value = generatedTask()..addAll({
+        'subject': 'English', 'sourceQuote': text, 'dueAt': '2026-11-18', 'dueTimeKnown': false,
+        'scheduledFor': day,
+      });
+      await expectLater(extract(clientFor((_) => {'tasks': [value], 'questions': []}), text: text), responseError);
+    }
+  });
+
+  test('explicit homework study day wins over a feasible default day and a later deadline', () async {
+    const text = 'Do English homework tomorrow, due Friday.';
+    final value = generatedTask()..addAll({
+      'subject': 'English', 'sourceQuote': 'due Friday.', 'dueAt': '2026-11-20',
+      'dueTimeKnown': false, 'scheduledFor': null,
+    });
+    final task = (await extract(clientFor((_) => {'tasks': [value], 'questions': []}), text: text)).single;
+    expect(task.due, DateTime(2026, 11, 20));
+    expect(task.scheduledFor, DateTime(2026, 11, 16));
+    expect(task.sourceQuote, text);
+    final wrong = {...value, 'scheduledFor': '2026-11-15'};
+    await expectLater(extract(clientFor((_) => {'tasks': [wrong], 'questions': []}), text: text), responseError);
+  });
+
+  test('a grounded review may have an optional proposed clock window today', () async {
+    const text = 'Review math.';
+    final value = generatedTask()..addAll({
+      'kind': 'revision', 'sourceQuote': text, 'dueAt': null, 'dueTimeKnown': false,
+      'scheduledFor': '2026-11-15', 'windowStartMinute': 1080, 'windowEndMinute': 1320,
+    });
+    final task = (await extract(clientFor((_) => {'tasks': [value], 'questions': []}), text: text)).single;
+    expect(task.scheduledFor, DateTime(2026, 11, 15));
+    expect(task.windowStartMinute, 1080);
+    expect(task.windowEndMinute, 1320);
+    expect(task.suggested, isTrue);
+    expect(task.due, isNull);
+  });
+
+  test('a deadline clock does not become a study clock or make homework optional', () async {
+    const text = 'English homework due tomorrow at 5 pm.';
+    final value = generatedTask()..addAll({
+      'subject': 'English', 'sourceQuote': text, 'dueAt': '2026-11-16T17:00:00', 'dueTimeKnown': true,
+      'scheduledFor': '2026-11-15', 'windowStartMinute': 1080, 'windowEndMinute': 1320,
+    });
+    final task = (await extract(clientFor((_) => {'tasks': [value], 'questions': []}), text: text)).single;
+    expect(task.due, DateTime(2026, 11, 16, 17));
+    expect(task.dueTimeKnown, isTrue);
+    expect(task.windowStartMinute, 1080);
+    expect(task.suggested, isFalse);
+  });
+
+  for (final fixture in [
+    ('Review math tomorrow evening.', 960, 1080),
+    ('Review math tomorrow at 5 pm.', 1080, 1320),
+  ]) {
+    test('an explicit study window or clock cannot be contradicted: ${fixture.$1}', () async {
+      final value = generatedTask()..addAll({
+        'kind': 'revision', 'sourceQuote': fixture.$1, 'dueAt': null, 'dueTimeKnown': false,
+        'scheduledFor': '2026-11-16', 'windowStartMinute': fixture.$2, 'windowEndMinute': fixture.$3,
+      });
+      await expectLater(extract(clientFor((_) => {'tasks': [value], 'questions': []}), text: fixture.$1), responseError);
+    });
+  }
+
+  test('an explicit study start permits a proposed closing bound without inventing a deadline', () async {
+    const text = 'Review math tomorrow at 5 pm.';
+    final value = generatedTask()..addAll({
+      'kind': 'revision', 'sourceQuote': text, 'dueAt': null, 'dueTimeKnown': false,
+      'scheduledFor': '2026-11-16', 'windowStartMinute': 1020, 'windowEndMinute': 1200,
+    });
+    final task = (await extract(clientFor((_) => {'tasks': [value], 'questions': []}), text: text)).single;
+    expect(task.windowStartMinute, 1020);
+    expect(task.windowEndMinute, 1200);
+    expect(task.due, isNull);
+  });
+
+  test('move resolves the actual source identity and signature without changing duration', () async {
+    const text = "Move tomorrow's math review to Friday. Keep the same duration.";
+    final original = StudyTask(id: 'existing-review', title: 'Math review', subject: 'Math',
+      due: null, scheduledFor: DateTime(2026, 11, 16), kind: TaskKind.review,
+      minutes: 60, spentSeconds: 2700, remainingSeconds: 900);
+    final value = generatedTask()..addAll({
+      'kind': 'revision', 'sourceQuote': text, 'dueAt': null, 'dueTimeKnown': false,
+      'scheduledFor': '2026-11-20', 'editTargetId': original.id,
+    });
+    final client = clientFor((_) => {'tasks': [value], 'questions': []});
+    final task = (await extract(client, text: text, context: StudySnapshot(tasks: [original]))).single;
+    expect(task.editTargetId, original.id);
+    expect(task.editBaseHash, await taskEditHash(original));
+    expect(task.scheduledFor, DateTime(2026, 11, 20));
+    expect(task.minutes, 60);
+    expect(task.remainingSeconds, 900);
+    expect(task.spentSeconds, 2700);
+  });
+
+  test('multiple matching move targets require clarification rather than choosing one', () async {
+    const text = "Move tomorrow's math review to Friday.";
+    final value = generatedTask()..addAll({
+      'kind': 'revision', 'sourceQuote': text, 'dueAt': null, 'dueTimeKnown': false,
+      'scheduledFor': '2026-11-20',
+    });
+    final client = clientFor((_) => {'tasks': [value], 'questions': []});
+    final tasks = ['one', 'two'].map((id) => StudyTask(id: id, title: 'Math review',
+      subject: 'Math', due: null, scheduledFor: DateTime(2026, 11, 16),
+      kind: TaskKind.review, minutes: 30)).toList();
+    await expectLater(extract(client, text: text, context: StudySnapshot(tasks: tasks)),
+      throwsA(isA<ClarificationRequired>()));
+  });
+
+  test('weekly review expands real unique dated drafts and retains the omitted exam', () async {
+    const text = 'History exam in 30 days; review history a little each week.';
+    final value = generatedTask()..addAll({
+      'title': 'Weekly history review', 'subject': 'History', 'kind': 'revision',
+      'origin': 'suggested', 'sourceQuote': 'review history a little each week',
+      'dueAt': null, 'dueTimeKnown': false,
+    });
+    final client = clientFor((_) => {'tasks': [value], 'questions': []});
+    final tasks = await extract(client, text: text);
+    final reviews = tasks.where((task) => task.kind == TaskKind.review).toList();
+    expect(reviews.map((task) => task.scheduledFor), [
+      DateTime(2026, 11, 15), DateTime(2026, 11, 22), DateTime(2026, 11, 29),
+      DateTime(2026, 12, 6), DateTime(2026, 12, 13),
+    ]);
+    expect(reviews.map((task) => task.id).toSet().length, 5);
+    expect(tasks.singleWhere((task) => task.kind == TaskKind.exam).due, DateTime(2026, 12, 15));
+  });
+
+  test('spaced review is persisted as dated occurrences, not a title-only promise', () async {
+    const text = 'Math exam in 30 days. Help me review before it, not just the night before.';
+    final value = generatedTask()..addAll({
+      'title': 'Math review', 'kind': 'revision', 'origin': 'suggested',
+      'sourceQuote': 'Help me review before it', 'dueAt': null, 'dueTimeKnown': false,
+    });
+    final client = clientFor((_) => {'tasks': [value], 'questions': []});
+    final reviews = (await extract(client, text: text)).where((task) => task.kind == TaskKind.review).toList();
+    expect(reviews.map((task) => task.scheduledFor).toSet(), {
+      DateTime(2026, 11, 15), DateTime(2026, 11, 22), DateTime(2026, 11, 29),
+      DateTime(2026, 12, 6), DateTime(2026, 12, 13),
+    });
+  });
+
+  test('repeated mistakes infer optional focused review while preserving the exam fact', () async {
+    const text = "I got the force and acceleration questions wrong again. There's a physics test in 30 days.";
+    final client = clientFor((_) => {'tasks': [], 'questions': []});
+    final tasks = await extract(client, text: text);
+    final exam = tasks.singleWhere((task) => task.kind == TaskKind.exam);
+    final review = tasks.singleWhere((task) => task.kind == TaskKind.review);
+    expect(exam.due, DateTime(2026, 12, 15));
+    expect(review.suggested, isTrue);
+    expect(review.sourceQuote, contains('force and acceleration'));
+    expect(review.due, isNull);
+  });
+
+  test('recurrence beyond 365 days is rejected without partial expansion', () async {
+    const text = 'Math exam in 400 days; review math weekly.';
+    final value = generatedTask()..addAll({
+      'kind': 'revision', 'origin': 'suggested', 'sourceQuote': 'review math weekly',
+      'dueAt': null, 'dueTimeKnown': false,
+      'repeatEveryDays': 7, 'repeatUntil': '2026-12-20',
+    });
+    final client = clientFor((_) => {'tasks': [value], 'questions': []});
+    await expectLater(extract(client, text: text, at: DateTime(2025, 11, 15)), responseError);
+  });
+
+  test('weekly start and end dates are grounded independently', () async {
+    const text = 'Review math weekly from tomorrow until 2026-12-07.';
+    final value = generatedTask()..addAll({
+      'kind': 'revision', 'sourceQuote': text, 'dueAt': null, 'dueTimeKnown': false,
+      'scheduledFor': '2026-11-16', 'repeatEveryDays': 7, 'repeatUntil': '2026-12-07',
+    });
+    final client = clientFor((_) => {'tasks': [value], 'questions': []});
+    final tasks = await extract(client, text: text);
+    expect(tasks.map((task) => task.scheduledFor), [
+      DateTime(2026, 11, 16), DateTime(2026, 11, 23), DateTime(2026, 11, 30), DateTime(2026, 12, 7),
+    ]);
+  });
+
+  test('a recurrence start is not silently treated as its missing end', () async {
+    const text = 'Review math weekly from tomorrow.';
+    final value = generatedTask()..addAll({
+      'kind': 'revision', 'sourceQuote': text, 'dueAt': null, 'dueTimeKnown': false,
+      'scheduledFor': '2026-11-16',
+    });
+    final client = clientFor((_) => {'tasks': [value], 'questions': []});
+    await expectLater(extract(client, text: text), throwsA(isA<ClarificationRequired>()));
+  });
+
+  test('weekly recurrence cannot silently become daily', () async {
+    const text = 'Math exam in 30 days; review math weekly.';
+    final value = generatedTask()..addAll({
+      'kind': 'revision', 'sourceQuote': 'review math weekly', 'dueAt': null, 'dueTimeKnown': false,
+      'repeatEveryDays': 1, 'repeatUntil': '2026-12-15',
+    });
+    final client = clientFor((_) => {'tasks': [value], 'questions': []});
+    await expectLater(extract(client, text: text), responseError);
+  });
+
+  test('aggregate occurrence limit rejects excess rather than truncating', () async {
+    const text = 'Review math every one day until 2027-11-15.';
+    final value = generatedTask()..addAll({
+      'kind': 'revision', 'sourceQuote': text, 'dueAt': null, 'dueTimeKnown': false,
+      'scheduledFor': '2026-11-15', 'repeatEveryDays': 1, 'repeatUntil': '2027-11-15',
+    });
+    final client = clientFor((_) => {'tasks': List.generate(6, (_) => {...value}), 'questions': []});
+    await expectLater(extract(client, text: text), responseError);
+  });
+
+  test('a negated exam in the same clause cannot create a calendar event', () async {
+    const text = 'Review math tomorrow evening not an exam.';
+    final value = generatedTask()..addAll({
+      'kind': 'revision', 'sourceQuote': text, 'dueAt': null, 'dueTimeKnown': false,
+    });
+    final client = clientFor((_) => {'tasks': [value], 'questions': []});
+    final task = (await extract(client, text: text)).single;
+    expect(task.kind, TaskKind.review);
+    expect(task.scheduledFor, DateTime(2026, 11, 16));
+  });
+
+  test('exam evidence does not silently schedule optional review on exam day', () async {
+    const text = 'Math exam in 30 days.';
+    final value = generatedTask()..addAll({
+      'kind': 'revision', 'origin': 'suggested', 'sourceQuote': text,
+      'dueAt': null, 'dueTimeKnown': false,
+    });
+    final client = clientFor((_) => {'tasks': [value], 'questions': []});
+    final tasks = await extract(client, text: text);
+    expect(tasks.singleWhere((task) => task.kind == TaskKind.review).scheduledFor, isNull);
+    expect(tasks.singleWhere((task) => task.kind == TaskKind.exam).due, DateTime(2026, 12, 15));
+  });
+
+  test('fully named edit resolves among reviews in the same subject', () async {
+    const text = 'Move Algebra practice review to Friday.';
+    final value = generatedTask()..addAll({
+      'kind': 'revision', 'sourceQuote': text, 'dueAt': null, 'dueTimeKnown': false,
+      'scheduledFor': '2026-11-20',
+    });
+    final client = clientFor((_) => {'tasks': [value], 'questions': []});
+    final tasks = ['Algebra practice review', 'Geometry practice review'].map((title) =>
+      StudyTask(id: title, title: title, subject: 'Math', due: null, kind: TaskKind.review, minutes: 30)).toList();
+    final result = (await extract(client, text: text, context: StudySnapshot(tasks: tasks))).single;
+    expect(result.editTargetId, 'Algebra practice review');
+  });
+
+  test('review now is a grounded study day rather than an unsupported invented date', () async {
+    const text = 'Biology exam in three weeks. Start reviewing now.';
+    final value = generatedTask()..addAll({
+      'title': 'Biology review', 'subject': 'Biology', 'kind': 'revision',
+      'sourceQuote': 'Start reviewing now.', 'dueAt': null, 'dueTimeKnown': false,
+      'scheduledFor': '2026-11-15',
+    });
+    final client = clientFor((_) => {'tasks': [value], 'questions': []});
+    final tasks = await extract(client, text: text);
+    expect(tasks.singleWhere((task) => task.kind == TaskKind.review).scheduledFor, DateTime(2026, 11, 15));
+    expect(tasks.singleWhere((task) => task.kind == TaskKind.exam).due, DateTime(2026, 12, 6));
+  });
+
+  for (final fixture in [
+    ('Biology exam in three weeks. Start reviewing now.', 'Biology', '2026-12-27'),
+    ("I got the force and acceleration questions wrong again. There's a physics test in 30 days.", 'Physics', '2027-01-05'),
+  ]) {
+    test('grounded exam supports optional inferred review occurrences: ${fixture.$1}', () async {
+      final value = generatedTask()..addAll({
+        'title': '${fixture.$2} review', 'subject': fixture.$2, 'kind': 'revision',
+        'origin': 'assigned', 'sourceQuote': fixture.$1, 'dueAt': null, 'dueTimeKnown': false,
+        'scheduledFor': '2026-12-06', 'repeatEveryDays': 7, 'repeatUntil': fixture.$3,
+        'reason': 'A proposed weekly spaced review plan ahead of the stated exam.',
+      });
+      final client = clientFor((_) => {'tasks': [value], 'questions': []});
+      final tasks = await extract(client, text: fixture.$1, at: DateTime(2026, 12, 6, 16));
+      final exam = tasks.singleWhere((task) => task.kind == TaskKind.exam);
+      final reviews = tasks.where((task) => task.kind == TaskKind.review).toList();
+      expect(exam.due, DateTime.parse(fixture.$3));
+      expect(reviews.first.scheduledFor, DateTime(2026, 12, 6));
+      expect(reviews.map((task) => task.scheduledFor).toSet().length, fixture.$2 == 'Biology' ? 3 : 5);
+      expect(reviews.every((task) => task.suggested && task.due == null &&
+        task.scheduledFor!.isBefore(exam.due!)), isTrue);
+    });
+  }
+
+  for (final text in [
+    'Start reviewing biology now.',
+    "Biology exam in three weeks. I don't need to review biology.",
+    'Biology exam in three weeks. Start reviewing math now.',
+    'Biology exam in three weeks. I got math questions wrong again.',
+    'Physics exam in three weeks and review Biology now.',
+  ]) {
+    test('inferred review cannot invent its goal or borrow a foreign/negative need: $text', () async {
+      final value = generatedTask()..addAll({
+        'subject': 'Biology', 'kind': 'revision', 'sourceQuote': text,
+        'dueAt': null, 'dueTimeKnown': false, 'scheduledFor': '2026-12-06',
+        'repeatEveryDays': 7, 'repeatUntil': '2026-12-27',
+      });
+      final client = clientFor((_) => {'tasks': [value], 'questions': []});
+      await expectLater(extract(client, text: text, at: DateTime(2026, 12, 6, 16)), responseError);
+    });
+  }
+
+  test('one scheduled spaced review still expands the requested distributed plan', () async {
+    const text = 'Math exam in 30 days. Help me review before it, not just the night before.';
+    final value = generatedTask()..addAll({
+      'title': 'Math review', 'kind': 'revision', 'origin': 'assigned',
+      'sourceQuote': 'Help me review before it', 'dueAt': null, 'dueTimeKnown': false,
+      'scheduledFor': '2026-11-17',
+    });
+    final client = clientFor((_) => {'tasks': [value], 'questions': []});
+    final reviews = (await extract(client, text: text)).where((task) => task.kind == TaskKind.review).toList();
+    expect(reviews.map((task) => task.scheduledFor), [
+      DateTime(2026, 11, 17), DateTime(2026, 11, 24), DateTime(2026, 12, 1), DateTime(2026, 12, 8),
+    ]);
+    expect(reviews.every((task) => task.suggested), isTrue);
+  });
+
+  test('moving an exam day preserves its stated clock instead of midnight', () async {
+    const text = 'Move Math exam to Friday.';
+    final original = StudyTask(id: 'exam-event', title: 'Math exam', subject: 'Math',
+      due: DateTime(2026, 11, 16, 17), dueTimeKnown: true, kind: TaskKind.exam, minutes: 60);
+    final value = generatedTask()..addAll({
+      'kind': 'exam', 'sourceQuote': text, 'dueAt': '2026-11-20', 'dueTimeKnown': false,
+      'editTargetId': original.id,
+    });
+    final client = clientFor((_) => {'tasks': [value], 'questions': []});
+    final task = (await extract(client, text: text, context: StudySnapshot(tasks: [original]))).single;
+    expect(task.due, DateTime(2026, 11, 20, 17));
+    expect(task.dueTimeKnown, isTrue);
+    expect(task.scheduledFor, isNull);
+  });
+
+  test('Chinese move can reference a normalized English subject without a duplicate', () async {
+    const text = '把明天的数学复习移到周五，时长不变。';
+    final original = StudyTask(id: 'math-review', title: 'Math review', subject: 'Math',
+      due: null, scheduledFor: DateTime(2026, 11, 16), kind: TaskKind.review, minutes: 30);
+    final value = generatedTask()..addAll({
+      'kind': 'revision', 'sourceQuote': text, 'dueAt': null, 'dueTimeKnown': false,
+      'scheduledFor': '2026-11-20',
+    });
+    final client = clientFor((_) => {'tasks': [value], 'questions': []});
+    final task = (await extract(client, text: text, context: StudySnapshot(tasks: [original]))).single;
+    expect(task.editTargetId, original.id);
+    expect(task.scheduledFor, DateTime(2026, 11, 20));
+  });
+
+  test('AI order excludes exam events, other study days and expired windows', () async {
+    final tasks = [
+      localTask('ready'),
+      localTask('event').copyWith(kind: TaskKind.exam),
+      localTask('later').copyWith(scheduledFor: DateTime(2026, 11, 16)),
+      localTask('yesterday').copyWith(scheduledFor: DateTime(2026, 11, 14)),
+      localTask('expired').copyWith(windowStartMinute: 960, windowEndMinute: 1000),
+    ];
+    final client = clientFor((body) {
+      expect(body['input']['eligibleTaskIds'], ['ready']);
+      expect(body['input']['context']['confirmedTasks'][2]['scheduledFor'], '2026-11-16');
+      expect(body['input']['context']['confirmedTasks'][0].containsKey('editBaseHash'), isFalse);
+      return emptyAdvice();
+    });
+    await plan(client, StudySnapshot(tasks: tasks));
+  });
 
   for (final basis in ['weakSubject', 'tomorrowCourse']) {
     test('exact $basis supports optional preparation but never a deadline', () async {
@@ -339,7 +879,7 @@ void main() {
   }
 
   test('injected gateway remains usable after client closes', () async {
-    final client = clientFor((_) => {'tasks': []});
+    final client = clientFor((_) => {'tasks': [], 'questions': []});
     client.close();
     expect((await client.gateway.status()).authenticated, isTrue);
   });

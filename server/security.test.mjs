@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import http from 'node:http';
 import { loadConfig } from './config.mjs';
 import { Store } from './store.mjs';
-import { validateAiRequest } from './schema.mjs';
+import { validateAiRequest, validateAiResult } from './schema.mjs';
 import { callProvider, MAX_RESPONSE_BYTES } from './provider.mjs';
 import { createStudyServer } from './server.mjs';
 
@@ -205,6 +205,8 @@ test('static serving has real wasm MIME and blocks traversal, dotfiles and symli
 
 test('provider failures cannot disclose reflected private text and are never retried or redirected', async t => {
   const privateText = 'sensitive-synthetic-homework-do-not-return';
+  const diagnostics = [];
+  t.mock.method(console, 'warn', (...args) => diagnostics.push(args));
   const received = [];
   const upstream = http.createServer((request, response) => {
     received.push(request.url);
@@ -231,6 +233,14 @@ test('provider failures cannot disclose reflected private text and are never ret
   } }), error => error.status === 502 && !error.message.includes(config.key));
   assert.equal(calls, 1);
   await assert.rejects(callProvider(config, 'extract', input(), { fetcher: async () => new Response('x'.repeat(MAX_RESPONSE_BYTES + 1), { headers: { 'Content-Type': 'application/json' } }) }), error => error.status === 502);
+  await assert.rejects(callProvider(config, 'extract', input(), { fetcher: async () => {
+    throw new Error(`${privateText} ${config.key}`, { cause: { code: 'ECONNRESET' } });
+  } }), error => error.status === 502 && !error.message.includes(privateText));
+  const stages = new Set(diagnostics.map(entry => entry[1].stage));
+  assert.ok(stages.has('transport') && stages.has('credential_filter') && stages.has('body'));
+  assert.ok(diagnostics.some(entry => entry[1].network === 'ECONNRESET'));
+  const logged = JSON.stringify(diagnostics);
+  assert.ok(!logged.includes(privateText) && !logged.includes(config.key));
 });
 
 test('provider dispatch failures still consume durable allowance and leak no input', async t => {
@@ -254,6 +264,7 @@ const confirmedTask = () => ({
   id: 'task', title: 'Read the assigned chapter', subject: 'English', kind: 'homework',
   stage: 'ready', minutes: 15, remainingSeconds: 900, spentSeconds: 2700, difficulty: 2,
   weak: false, dueAt: null, dueTimeKnown: false, deferUntil: null,
+  scheduledFor: null, windowStartMinute: null, windowEndMinute: null,
   sourceCaptureId: '', sourceQuote: '', reason: '',
   steps: [{ id: 'task-step-0', title: 'Read chapter' }],
 });
@@ -334,4 +345,153 @@ test('calendar overflow, secrets, excessive target days and duplicate confirmed 
   const duplicate = planBody(); duplicate.input.context.confirmedTasks.push(confirmedTask());
   assert.throws(() => validateAiRequest(duplicate));
   assert.throws(() => loadConfig({ STUDYORBIT_API_KEY: 'synthetic-key', STUDYORBIT_MODEL: 'synthetic-key' }));
+});
+
+test('calendar context rejects ineligible events, other study days and invalid windows', () => {
+  for (const patch of [
+    { kind: 'exam' }, { scheduledFor: '2026-11-16' }, { scheduledFor: '2026-11-14' },
+    { windowStartMinute: 960, windowEndMinute: 1000 },
+    { windowStartMinute: 1200, windowEndMinute: null },
+    { windowStartMinute: 1200, windowEndMinute: 1100 },
+    { scheduledFor: '2026-02-30' }, { editTargetId: 'forbidden' },
+  ]) {
+    const body = planBody();
+    Object.assign(body.input.context.confirmedTasks[0], patch);
+    assert.throws(() => validateAiRequest(body));
+  }
+  const evening = planBody();
+  Object.assign(evening.input.context.confirmedTasks[0], { windowStartMinute: 1080, windowEndMinute: 1320 });
+  assert.equal(validateAiRequest(evening).input.context.confirmedTasks[0].windowStartMinute, 1080);
+});
+
+const wireTask = () => ({
+  title: 'Review fractions', subject: 'Math', kind: 'revision', origin: 'suggested',
+  minutes: 30, difficulty: 2, dueAt: null, dueTimeKnown: false,
+  scheduledFor: null, windowStartMinute: null, windowEndMinute: null,
+  editTargetId: '', repeatEveryDays: null, repeatUntil: null,
+  sourceQuote: 'Review fractions', reason: 'Requested optional review', steps: [],
+  evidenceCaptureId: '', basis: '', basisValue: '',
+});
+
+test('extract protocol preserves actionable questions and full calendar fields', async () => {
+  const result = { tasks: [wireTask()], questions: ['Which day should this review start?'] };
+  assert.deepEqual(validateAiResult('extract', result), result);
+  const config = { key: 'synthetic-provider', model: 'test-model', endpoint: 'https://provider.invalid/v1' };
+  const response = await callProvider(config, 'extract', input(), {
+    fetcher: async () => new Response(JSON.stringify({
+      choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(result) } }],
+    }), { headers: { 'Content-Type': 'application/json' } }),
+  });
+  assert.deepEqual(JSON.parse(response.choices[0].message.content), result);
+  assert.throws(() => validateAiResult('extract', { tasks: [] }));
+  assert.throws(() => validateAiResult('extract', { tasks: [], questions: [''] }));
+});
+
+test('wire calendar results fail closed on invalid date, recurrence, edits and event blocks', () => {
+  for (const patch of [
+    { scheduledFor: '2026-02-30' }, { dueAt: '2026-11-16T17:00:00Z', dueTimeKnown: true },
+    { repeatEveryDays: 0, repeatUntil: '2026-12-15' },
+    { repeatEveryDays: 7 }, { editBaseHash: 'never-trust-provider-hashes' },
+    { windowStartMinute: 1080 }, { windowStartMinute: 1320, windowEndMinute: 1080 },
+    { kind: 'exam', origin: 'assigned', scheduledFor: '2026-11-16' },
+  ]) {
+    assert.throws(() => validateAiResult('extract', { tasks: [{ ...wireTask(), ...patch }], questions: [] }));
+  }
+  for (const patch of [{ editTargetId: 'task' }, { repeatEveryDays: 7, repeatUntil: '2026-12-15' }]) {
+    assert.throws(() => validateAiResult('plan', {
+      order: [], dependencies: {}, reasons: {}, suggestions: [{ ...wireTask(), ...patch }],
+    }));
+  }
+});
+
+test('unknown exam duration normalizes only events, never required study work', () => {
+  const exam = { ...wireTask(), kind: 'exam', origin: 'assigned', minutes: null };
+  const event = validateAiResult('extract', { tasks: [exam], questions: [] }).tasks[0];
+  assert.equal(event.minutes, 0);
+  for (const minutes of [null, 0]) {
+    assert.throws(() => validateAiResult('extract', { tasks: [{ ...wireTask(), minutes }], questions: [] }));
+  }
+  for (const patch of [{ evidenceCaptureId: 'current-capture' }, { basis: 'sourceText' }]) {
+    assert.throws(() => validateAiResult('extract', { tasks: [{ ...wireTask(), ...patch }], questions: [] }));
+  }
+});
+
+test('extraction binds current-source citations without trusting historical citations', async () => {
+  const config = { key: 'synthetic-provider', model: 'test-model', endpoint: 'https://provider.invalid/v1' };
+  const task = wireTask();
+  delete task.evidenceCaptureId;
+  delete task.basis;
+  delete task.basisValue;
+  const respond = value => async () => new Response(JSON.stringify({
+    choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ tasks: [value], questions: [] }) } }],
+  }), { headers: { 'Content-Type': 'application/json' } });
+  const currentInput = { ...input(), sourceText: task.sourceQuote };
+  for (const citation of [
+    {},
+    { evidenceCaptureId: currentInput.captureId },
+    { basis: 'sourceText', basisValue: currentInput.sourceText },
+    { evidenceCaptureId: currentInput.captureId, basis: 'sourceText', basisValue: currentInput.sourceText },
+  ]) {
+    const response = await callProvider(config, 'extract', currentInput, { fetcher: respond({ ...task, ...citation }) });
+    assert.deepEqual(JSON.parse(response.choices[0].message.content).tasks[0], wireTask());
+  }
+  for (const citation of [
+    { evidenceCaptureId: 'historical-capture' },
+    { evidenceCaptureId: currentInput.captureId, basis: 'textEvidence' },
+    { basis: 'sourceText', basisValue: 'A different historical source.' },
+    { basisValue: null },
+  ]) {
+    await assert.rejects(callProvider(config, 'extract', currentInput, {
+      fetcher: respond({ ...task, ...citation }),
+    }), error => error.status === 502);
+  }
+});
+
+test('event non-applicable difficulty cannot discard a grounded multi-task extraction', async () => {
+  const config = { key: 'synthetic-provider', model: 'test-model', endpoint: 'https://provider.invalid/v1' };
+  const homework = { ...wireTask(), title: 'English homework', subject: 'English',
+    kind: 'homework', origin: 'assigned', dueAt: '2026-12-07', sourceQuote: 'English homework due tomorrow.' };
+  const exam = { ...wireTask(), title: 'History exam', subject: 'History', kind: 'exam',
+    origin: 'assigned', minutes: 0, difficulty: 0, dueAt: '2027-01-05', sourceQuote: 'History exam in 30 days' };
+  const review = { ...wireTask(), title: 'Weekly History review', subject: 'History',
+    scheduledFor: '2026-12-06', repeatEveryDays: 7, repeatUntil: '2027-01-05',
+    sourceQuote: 'review history a little each week' };
+  const respond = tasks => async () => new Response(JSON.stringify({
+    choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ tasks, questions: [] }) } }],
+  }), { headers: { 'Content-Type': 'application/json' } });
+  const response = await callProvider(config, 'extract', input(), { fetcher: respond([homework, exam, review]) });
+  assert.deepEqual(JSON.parse(response.choices[0].message.content).tasks,
+    [homework, { ...exam, difficulty: 2 }, review]);
+  for (const invalid of [{ ...review, difficulty: 0 }, { ...exam, difficulty: -1 }, { ...exam, difficulty: 4 }]) {
+    await assert.rejects(callProvider(config, 'extract', input(), { fetcher: respond([invalid]) }),
+      error => error.status === 502);
+  }
+});
+
+test('extraction defaults only absent neutral metadata and keeps clock precision explicit', async () => {
+  const config = { key: 'synthetic-provider', model: 'test-model', endpoint: 'https://provider.invalid/v1' };
+  const minimal = { title: 'Review Biology', subject: 'Biology', kind: 'revision', origin: 'suggested',
+    minutes: 45, difficulty: 2, sourceQuote: 'Start reviewing now.', reason: 'Optional review before the stated exam.' };
+  const respond = value => async () => new Response(JSON.stringify({
+    choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(value) } }],
+  }), { headers: { 'Content-Type': 'application/json' } });
+  const response = await callProvider(config, 'extract', input(), { fetcher: respond({ tasks: [minimal] }) });
+  const canonical = JSON.parse(response.choices[0].message.content);
+  assert.deepEqual(canonical.questions, []);
+  assert.deepEqual(canonical.tasks[0], { ...minimal, dueAt: null, dueTimeKnown: false, scheduledFor: null,
+    windowStartMinute: null, windowEndMinute: null, editTargetId: '', repeatEveryDays: null, repeatUntil: null,
+    evidenceCaptureId: '', basis: '', basisValue: '', steps: [] });
+  const dated = { ...minimal, kind: 'homework', origin: 'assigned', dueAt: '2026-12-07' };
+  const dateResponse = await callProvider(config, 'extract', input(), { fetcher: respond({ tasks: [dated] }) });
+  assert.equal(JSON.parse(dateResponse.choices[0].message.content).tasks[0].dueTimeKnown, false);
+  for (const invalid of [
+    { tasks: [{ ...dated, dueAt: '2026-12-07T17:00:00' }] },
+    { tasks: [minimal], questions: null },
+    { tasks: [{ ...minimal, windowStartMinute: 1080 }] },
+    { tasks: [{ ...minimal, unknownField: null }] },
+    { tasks: [{ ...minimal, minutes: null }] },
+  ]) {
+    await assert.rejects(callProvider(config, 'extract', input(), { fetcher: respond(invalid) }),
+      error => error.status === 502);
+  }
 });

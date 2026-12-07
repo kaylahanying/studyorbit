@@ -32,6 +32,25 @@ const ink = Color(0xFF222541),
     violet = Color(0xFF7363D9),
     mint = Color(0xFFCEE9DE),
     canvas = Color(0xFFF7F8FC);
+
+String _minuteLabel(int minute) =>
+    '${(minute ~/ 60).toString().padLeft(2, '0')}:${(minute % 60).toString().padLeft(2, '0')}';
+
+String _studyScheduleLabel(StudyTask task) {
+  if (task.kind == TaskKind.exam) {
+    return task.due == null ? 'Exam event · date not set'
+        : 'Exam event · ${calendarDateKey(task.due!)}${task.dueTimeKnown ? ' ${clockTime(task.due!)}' : ''}';
+  }
+  final day = task.scheduledFor;
+  final window = task.windowStartMinute == null ? ''
+      : ' · ${_minuteLabel(task.windowStartMinute!)}–${_minuteLabel(task.windowEndMinute!)}';
+  return '${day == null ? 'Study date not set' : 'Study on ${calendarDateKey(day)}'}$window';
+}
+
+bool _appearsOnDay(StudyTask task, DateTime day) =>
+    task.due != null && sameCalendarDay(task.due!, day) ||
+    task.kind != TaskKind.exam && task.scheduledFor != null &&
+        sameCalendarDay(task.scheduledFor!, day);
 const subjects = [
   'Math',
   'English',
@@ -181,6 +200,7 @@ class _HomeState extends State<Home> {
   }
 
   Future<void> focus(StudyTask task, [int? minutes]) async {
+    if (task.kind == TaskKind.exam) return;
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => FocusPage(task: task, store: store, minutes: minutes),
@@ -955,7 +975,7 @@ class _HomeState extends State<Home> {
                       ],
                     ),
                   ),
-                  if (task != null)
+                  if (task != null && task.kind != TaskKind.exam)
                     IconButton(
                       tooltip: 'Focus',
                       onPressed: () => focus(task, b.minutes),
@@ -1144,7 +1164,9 @@ class _HomeState extends State<Home> {
         children: [
           Row(
             children: [
-              Checkbox(
+              if (t.kind == TaskKind.exam)
+                const Padding(padding: EdgeInsets.all(12), child: Icon(Icons.event_outlined))
+              else Checkbox(
                 value: t.done,
                 onChanged: (_) => action(() => store.toggle(t)),
               ),
@@ -1165,7 +1187,8 @@ class _HomeState extends State<Home> {
                       ),
                       const SizedBox(height: 6),
                       Text(
-                        '${t.subject} · ${kindName(t.kind)} · ${deadlineLabel(t)} · ${t.remaining} min left',
+                        '${t.subject} · ${kindName(t.kind)} · ${_studyScheduleLabel(t)}'
+                        '${t.kind == TaskKind.exam ? '' : '\n${deadlineLabel(t)} · ${t.remaining} min left'}',
                         style: const TextStyle(color: muted, fontSize: 11),
                       ),
                     ],
@@ -1183,9 +1206,9 @@ class _HomeState extends State<Home> {
                       _deleteTask(t);
                   }
                 },
-                itemBuilder: (_) => const [
-                  PopupMenuItem(value: 'edit', child: Text('Edit task')),
-                  PopupMenuItem(
+                itemBuilder: (_) => [
+                  const PopupMenuItem(value: 'edit', child: Text('Edit task')),
+                  if (t.kind != TaskKind.exam) const PopupMenuItem(
                     value: 'defer',
                     child: Text('Defer until tomorrow'),
                   ),
@@ -1206,7 +1229,7 @@ class _HomeState extends State<Home> {
                     'Deferred until ${t.deferredUntil!.month}/${t.deferredUntil!.day}',
                     const Color(0xFFE9F1EC),
                   ),
-                if (!t.done)
+                if (!t.done && t.kind != TaskKind.exam)
                   TextButton.icon(
                     onPressed: () => t.remainingSeconds == 0 ? edit(t) : focus(t),
                     icon: const Icon(Icons.play_arrow_rounded, size: 17),
@@ -1248,7 +1271,7 @@ class _HomeState extends State<Home> {
     final days = DateTime(selectedDay.year, selectedDay.month + 1, 0).day;
     final offset = first.weekday - 1;
     final daily = store.tasks
-        .where((t) => t.due != null && dayOnly(t.due!) == selectedDay)
+        .where((t) => _appearsOnDay(t, selectedDay))
         .toList();
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1342,8 +1365,9 @@ class _HomeState extends State<Home> {
                       selectedDay.month,
                       i - offset + 1,
                     );
-                    final has = store.tasks.any((t) => t.due != null && dayOnly(t.due!) == d);
+                    final has = store.tasks.any((t) => _appearsOnDay(t, d));
                     return InkWell(
+                      key: ValueKey('calendar-${calendarDateKey(d)}'),
                       borderRadius: BorderRadius.circular(14),
                       onTap: () => setState(() => selectedDay = d),
                       child: Container(
@@ -1387,17 +1411,17 @@ class _HomeState extends State<Home> {
         ),
         const SizedBox(height: 22),
         Text(
-          '${selectedDay.month}/${selectedDay.day} · Tasks due',
+          '${selectedDay.month}/${selectedDay.day} · Study, deadlines & exams',
           style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 18),
         ),
         const SizedBox(height: 14),
         if (daily.isEmpty)
-          _empty('No tasks due today', 'Leave a little room for yourself.'),
+          _empty('No study or events on this day', 'Leave a little room for yourself.'),
         for (final t in daily) _taskCard(t),
-        if (store.tasks.any((t) => t.due == null)) ...[
+        if (store.tasks.any((t) => t.due == null && t.scheduledFor == null)) ...[
           const SizedBox(height: 20),
           const Text('No deadline', style: TextStyle(fontWeight: FontWeight.w700)),
-          for (final t in store.tasks.where((t) => t.due == null)) _taskCard(t),
+          for (final t in store.tasks.where((t) => t.due == null && t.scheduledFor == null)) _taskCard(t),
         ],
       ],
     );

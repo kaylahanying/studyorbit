@@ -97,6 +97,11 @@ void main() {
     expect(migrated.tasks.single.spentSeconds, 90);
     expect(migrated.tasks.single.remainingSeconds, 1710);
     expect(migrated.tasks.single.dueTimeKnown, isFalse);
+    expect(migrated.tasks.single.scheduledFor, isNull);
+    expect(migrated.tasks.single.windowStartMinute, isNull);
+    expect(migrated.tasks.single.windowEndMinute, isNull);
+    expect(migrated.tasks.single.editTargetId, isEmpty);
+    expect(migrated.tasks.single.editBaseHash, isEmpty);
     expect(migrated.tasks.single.toJson()['due'], '2026-11-03');
     expect(migrated.tomorrowSubjects, {'Math'});
     expect(migrated.coursesDate, isNull);

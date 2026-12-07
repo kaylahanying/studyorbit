@@ -46,7 +46,6 @@ class Planner {
         (t.weak ? 25 : 0) +
         t.difficulty * 4 +
         (tomorrowSubjects.contains(t.subject) ? 12 : 0) +
-        (t.kind == TaskKind.exam ? 8 : 0) +
         10 / (t.remaining + 1);
   }
 
@@ -63,7 +62,8 @@ class Planner {
     final end = DateTime(day.year, day.month, day.day, 21);
     var cursor = from != null && from.isAfter(start) ? from : start;
     if (cursor.isAfter(end)) cursor = end;
-    final active = tasks.where((t) => !t.done &&
+    final active = tasks.where((t) => !t.done && t.kind != TaskKind.exam &&
+        (t.scheduledFor == null || sameCalendarDay(t.scheduledFor!, day)) &&
         (t.deferredUntil == null ||
           !dayOnly(t.deferredUntil!).isAfter(dayOnly(day)))).toList();
     final needsEstimates = active.where((t) => t.remainingSeconds == 0)
@@ -99,6 +99,7 @@ class Planner {
       ),
     ];
     var studySinceBreak = 0;
+    var restMinutes = 0;
     final parts = <String, int>{};
     while (cursor.isBefore(end)) {
       final active = fixed.where(
@@ -109,33 +110,63 @@ class Planner {
         blocks.add(PlanBlock(cursor, b.end, b.title, subtitle: b.subtitle));
         cursor = b.end;
         studySinceBreak = 0;
+        restMinutes = 0;
         continue;
       }
       final nextFixed = fixed.firstWhere(
         (b) => b.start.isAfter(cursor),
         orElse: () => PlanBlock(end, end, ''),
       );
-      final available = nextFixed.start.difference(cursor).inMinutes;
-      final pending = eligible.where((t) => remaining[t.id]! > 0 &&
-          (dependencies[t.id] ?? const <String>[]).every((id) =>
-            byId[id]?.done == true ||
-            (remaining.containsKey(id) && remaining[id] == 0)));
+      var boundary = nextFixed.start;
+      DateTime windowTime(int minute) =>
+          DateTime(day.year, day.month, day.day, 0, minute);
+      StudyTask? task;
+      for (final candidate in eligible) {
+        if (remaining[candidate.id]! <= 0 ||
+            !(dependencies[candidate.id] ?? const <String>[]).every((id) =>
+              byId[id]?.done == true ||
+              (remaining.containsKey(id) && remaining[id] == 0))) {
+          continue;
+        }
+        // Reconsider priority at every opening window instead of skipping an
+        // entire free period or studying through a later task's requested slot.
+        final opening = candidate.windowStartMinute;
+        if (opening != null) {
+          final time = windowTime(opening);
+          if (time.isAfter(cursor)) {
+            if (time.isBefore(boundary)) boundary = time;
+            continue;
+          }
+          if (!cursor.isBefore(windowTime(candidate.windowEndMinute!))) continue;
+        }
+        // Expiring windows precede unconstrained work. Ties preserve advice and
+        // score order; unfinished prerequisites above still block the task.
+        if (task == null || (candidate.windowEndMinute ?? 1440) <
+            (task.windowEndMinute ?? 1440)) {
+          task = candidate;
+        }
+      }
+      final available = boundary.difference(cursor).inMinutes;
       // Unknown, deferred, exhausted, or cyclic prerequisites remain blocked;
       // advice never promotes them into an eligible task.
-      if (available <= 0 || pending.isEmpty) {
+      if (available <= 0 || task == null) {
         blocks.add(
           PlanBlock(
             cursor,
-            nextFixed.start,
+            boundary,
             'Independent study / Free time',
             subtitle: 'Your time, your choice',
           ),
         );
-        cursor = nextFixed.start;
+        cursor = boundary;
+        // Waiting is a real rest, not accumulated study time.
+        restMinutes += available;
+        if (restMinutes >= 10) studySinceBreak = 0;
         continue;
       }
       if (studySinceBreak >= 45) {
-        final length = available < 10 ? available : 10;
+        final needed = 10 - restMinutes;
+        final length = available < needed ? available : needed;
         final until = cursor.add(Duration(minutes: length));
         blocks.add(
           PlanBlock(
@@ -146,14 +177,16 @@ class Planner {
           ),
         );
         cursor = until;
-        studySinceBreak = 0;
+        restMinutes += length;
+        if (restMinutes >= 10) studySinceBreak = 0;
         continue;
       }
-      final task = pending.first;
       final length = [
         remaining[task.id]!,
         45 - studySinceBreak,
         available,
+        if (task.windowEndMinute != null)
+          windowTime(task.windowEndMinute!).difference(cursor).inMinutes,
       ].reduce((a, b) => a < b ? a : b);
       final until = cursor.add(Duration(minutes: length));
       parts[task.id] = (parts[task.id] ?? 0) + 1;
@@ -169,6 +202,7 @@ class Planner {
       );
       remaining[task.id] = remaining[task.id]! - length;
       studySinceBreak += length;
+      restMinutes = 0;
       cursor = until;
     }
     return EveningPlan(

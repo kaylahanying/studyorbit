@@ -134,22 +134,60 @@ class StudyController extends ChangeNotifier {
           ? tomorrowSubjects : const <String>{};
 
   Future<void> add(List<StudyTask> items) {
-    final confirmed = items.map((task) => task.copyWith(suggested: false)).toList();
-    return _mutate(() {
-      if (confirmed.isEmpty) return null;
-      final ids = confirmed.map((task) => task.id).toSet();
-      if (ids.length != confirmed.length || tasks.any((task) => ids.contains(task.id))) {
-        throw const RepositoryException('duplicate_task', 'A selected task is already confirmed. Review the task list before adding it again.');
+    final incoming = List<StudyTask>.of(items);
+    return _enqueue(() async {
+      if (incoming.isEmpty) return;
+      final draftIds = incoming.map((task) => task.id).toSet();
+      final byId = {for (final task in tasks) task.id: task};
+      final changedIds = <String>{};
+      final replacements = <String, StudyTask>{};
+      final additions = <StudyTask>[];
+      if (draftIds.length != incoming.length) {
+        throw const RepositoryException('duplicate_task',
+          'A task was selected more than once. Review the selected drafts.');
       }
-      return snapshot.copyWith(tasks: [...tasks, ...confirmed],
-        drafts: drafts.where((task) => !ids.contains(task.id)).toList(),
-        history: _history('Added ${confirmed.length} ${confirmed.length == 1 ? 'task' : 'tasks'}'));
+      for (final draft in incoming) {
+        StudyTask confirmed;
+        if (draft.editTargetId.isNotEmpty) {
+          final saved = byId[draft.editTargetId];
+          if (saved == null || draft.editBaseHash != await taskEditHash(saved)) {
+            throw const RepositoryException('edit_stale',
+              'The original task changed or no longer exists. Review it and request the edit again.');
+          }
+          final durationChanged = draft.minutes != saved.minutes;
+          confirmed = draft.copyWith(id: saved.id, spentSeconds: saved.spentSeconds,
+            minutes: durationChanged ? draft.minutes : saved.minutes,
+            remainingSeconds: durationChanged
+              ? max(0, draft.minutes * 60 - saved.spentSeconds) : saved.remainingSeconds,
+            done: saved.done, suggested: false, editTargetId: '', editBaseHash: '');
+          replacements[saved.id] = confirmed;
+        } else {
+          if (draft.editBaseHash.isNotEmpty || byId.containsKey(draft.id)) {
+            throw const RepositoryException('duplicate_task',
+              'A selected task is already confirmed or has an incomplete edit signature.');
+          }
+          confirmed = draft.copyWith(suggested: false, editTargetId: '', editBaseHash: '');
+          additions.add(confirmed);
+        }
+        if (!changedIds.add(confirmed.id)) {
+          throw const RepositoryException('duplicate_task',
+            'Multiple selected drafts change the same task. Confirm only one edit per task.');
+        }
+      }
+      await _commit(snapshot.copyWith(
+        tasks: [...tasks.map((task) => replacements[task.id] ?? task), ...additions],
+        drafts: drafts.where((task) => !draftIds.contains(task.id)).toList(),
+        adviceByDate: {},
+        history: _history(replacements.isEmpty
+          ? 'Added ${additions.length} ${additions.length == 1 ? 'task' : 'tasks'}'
+          : 'Confirmed ${incoming.length} task changes')));
     });
   }
 
   Future<void> saveTask(StudyTask task) => _mutate(() {
     final saved = _task(task.id);
-    final edited = task.copyWith(spentSeconds: saved.spentSeconds, suggested: false);
+    final edited = task.copyWith(spentSeconds: saved.spentSeconds, suggested: false,
+      editTargetId: '', editBaseHash: '');
     return snapshot.copyWith(tasks: tasks.map((item) => item.id == task.id ? edited : item).toList(),
       history: _history('Edited task: ${edited.title}'));
   });
@@ -230,8 +268,13 @@ class StudyController extends ChangeNotifier {
         'Your library changed while AI advice was being prepared. Request a new plan; no advice or suggestions were applied.');
     }
     final checked = PlanAdvice.fromJson(advice.toJson());
-    final eligible = tasks.where((task) => !task.done && task.remainingSeconds > 0 &&
-      (task.deferredUntil == null || !dayOnly(task.deferredUntil!).isAfter(dayOnly(day))))
+    final eligible = tasks.where((task) => !task.done && task.kind != TaskKind.exam &&
+      task.remainingSeconds > 0 &&
+      (task.scheduledFor == null || sameCalendarDay(task.scheduledFor!, day)) &&
+      (task.deferredUntil == null || !dayOnly(task.deferredUntil!).isAfter(dayOnly(day))) &&
+      (task.windowStartMinute == null ||
+        (task.windowEndMinute! > 16 * 60 && task.windowStartMinute! < 20 * 60 + 40 &&
+          !(task.windowStartMinute! >= 18 * 60 && task.windowEndMinute! <= 18 * 60 + 30))))
       .map((task) => task.id).toSet();
     if (checked.order.any((id) => !eligible.contains(id)) ||
         checked.reasons.keys.any((id) => !eligible.contains(id)) ||
@@ -274,6 +317,10 @@ class StudyController extends ChangeNotifier {
       return null;
     }
     final task = _task(taskId);
+    if (task.kind == TaskKind.exam) {
+      throw const RepositoryException('event_focus',
+        'Exams are calendar events. Select a study task to record focus time.');
+    }
     final record = StudyFocusRecord.fromJson(StudyFocusRecord(id: recordId,
       taskId: taskId, taskTitle: task.title, subject: task.subject,
       startedAt: startedAt, endedAt: endedAt, focusedSeconds: seconds).toJson());
@@ -338,7 +385,7 @@ class StudyController extends ChangeNotifier {
         due: due, minutes: 30, kind: TaskKind.preview),
       StudyTask(id: '${now.microsecondsSinceEpoch}-c',
         title: 'Force and motion · Exam review', subject: 'Physics',
-        due: calendarDayAfter(now, 2), minutes: 60, kind: TaskKind.exam,
+        due: calendarDayAfter(now, 2), minutes: 60, kind: TaskKind.review,
         difficulty: 3, steps: ['Review formulas', 'Practice example problems', 'Review mistakes']),
     ]);
   }
@@ -346,7 +393,9 @@ class StudyController extends ChangeNotifier {
   static String _fingerprint(StudyTask task) =>
       '${normalizeSubject(task.subject).toLowerCase()}|${task.kind.name}|'
       '${task.title.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ')}|'
-      '${task.due == null ? '' : calendarDateKey(task.due!)}';
+      '${task.due == null ? '' : calendarDateKey(task.due!)}|'
+      '${task.scheduledFor == null ? '' : calendarDateKey(task.scheduledFor!)}|'
+      '${task.windowStartMinute ?? ''}|${task.windowEndMinute ?? ''}';
 
   static String _message(Object error) => error is RepositoryException
       ? error.message : 'The change could not be saved. Your previous records are unchanged. Check device storage and try again.';

@@ -14,7 +14,9 @@ class SavedSourcesPage extends StatelessWidget {
         'Delete this original text or feedback from your local library? '
         'Tasks, drafts and their quoted excerpts will remain. Saved AI plans will be invalidated. '
         'Export a backup first if you want to keep the complete source. This cannot be undone.',
-        confirmLabel: 'Delete source')) return;
+        confirmLabel: 'Delete source')) {
+      return;
+    }
     try {
       await store.deleteEvidence(source.id);
     } catch (_) {

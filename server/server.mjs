@@ -184,8 +184,14 @@ export async function createStudyServer(config, { fetcher } = {}) {
     } finally {
       if (reservation) store.release(reservation);
       if (controller) controllers.delete(controller);
-      // Do not drain an oversized/rejected untrusted request indefinitely.
-      if (!request.complete && !response.destroyed) response.once('finish', () => request.destroy());
+      // complete can still be false while a bodyless GET is being dispatched.
+      // Recheck at finish: destroying an already-complete request also destroys
+      // its healthy keep-alive socket. Only incomplete rejected uploads close.
+      if (!request.complete && !response.destroyed) {
+        response.once('finish', () => {
+          if (!request.complete) request.destroy();
+        });
+      }
     }
   });
   server.requestTimeout = 15000;

@@ -1,3 +1,7 @@
+import 'dart:convert';
+
+import 'package:cryptography/cryptography.dart';
+
 import 'validation.dart';
 
 const _unchanged = Object();
@@ -9,7 +13,8 @@ class StudyTask {
     'id', 'title', 'subject', 'due', 'minutes', 'kind', 'difficulty',
     'weak', 'done', 'spentSeconds', 'remainingSeconds', 'steps',
     'deferredUntil', 'sourceCaptureId', 'sourceQuote', 'reason',
-    'suggested', 'dueTimeKnown',
+    'suggested', 'dueTimeKnown', 'scheduledFor', 'windowStartMinute',
+    'windowEndMinute', 'editTargetId', 'editBaseHash',
   };
 
   StudyTask({
@@ -31,16 +36,22 @@ class StudyTask {
     this.reason = '',
     this.suggested = false,
     this.dueTimeKnown = false,
+    this.scheduledFor,
+    this.windowStartMinute,
+    this.windowEndMinute,
+    this.editTargetId = '',
+    this.editBaseHash = '',
   }) : remainingSeconds = remainingSeconds ?? minutes * 60,
        steps = List.unmodifiable(steps);
 
   final String id, title, subject;
-  final DateTime? due, deferredUntil;
+  final DateTime? due, deferredUntil, scheduledFor;
   final int minutes, difficulty, spentSeconds, remainingSeconds;
+  final int? windowStartMinute, windowEndMinute;
   final TaskKind kind;
   final bool weak, done, suggested, dueTimeKnown;
   final List<String> steps;
-  final String sourceCaptureId, sourceQuote, reason;
+  final String sourceCaptureId, sourceQuote, reason, editTargetId, editBaseHash;
 
   int get remaining => (remainingSeconds + 59) ~/ 60;
 
@@ -63,6 +74,11 @@ class StudyTask {
     String? reason,
     bool? suggested,
     bool? dueTimeKnown,
+    Object? scheduledFor = _unchanged,
+    Object? windowStartMinute = _unchanged,
+    Object? windowEndMinute = _unchanged,
+    String? editTargetId,
+    String? editBaseHash,
   }) => StudyTask(
     id: id ?? this.id,
     title: title ?? this.title,
@@ -83,6 +99,14 @@ class StudyTask {
     reason: reason ?? this.reason,
     suggested: suggested ?? this.suggested,
     dueTimeKnown: dueTimeKnown ?? (due == null ? false : this.dueTimeKnown),
+    scheduledFor: identical(scheduledFor, _unchanged)
+        ? this.scheduledFor : scheduledFor as DateTime?,
+    windowStartMinute: identical(windowStartMinute, _unchanged)
+        ? this.windowStartMinute : windowStartMinute as int?,
+    windowEndMinute: identical(windowEndMinute, _unchanged)
+        ? this.windowEndMinute : windowEndMinute as int?,
+    editTargetId: editTargetId ?? this.editTargetId,
+    editBaseHash: editBaseHash ?? this.editBaseHash,
   );
 
   Map<String, dynamic> toJson() => {
@@ -105,19 +129,40 @@ class StudyTask {
     'reason': reason,
     'suggested': suggested,
     'dueTimeKnown': dueTimeKnown,
+    'scheduledFor': scheduledFor == null ? null : calendarDateKey(scheduledFor!),
+    'windowStartMinute': windowStartMinute,
+    'windowEndMinute': windowEndMinute,
+    'editTargetId': editTargetId,
+    'editBaseHash': editBaseHash,
   };
 
   factory StudyTask.fromJson(Map<String, dynamic> j) {
     jsonFields(j, jsonFieldNames,
         required: const {'id', 'title', 'subject', 'due', 'minutes'});
-    final minutes = jsonInt(j['minutes'], min: 1, max: 10080);
     dynamic field(String name, dynamic fallback) =>
         j.containsKey(name) ? j[name] : fallback;
+    final kind = TaskKind.values[jsonInt(field('kind', 0), max: 3)];
+    final minutes = jsonInt(j['minutes'],
+        min: kind == TaskKind.exam ? 0 : 1, max: 10080);
     final spent = jsonInt(field('spentSeconds', 0));
     final dueTimeKnown = jsonBool(field('dueTimeKnown', false));
     final due = j['due'] == null ? null : jsonDate(j['due']);
     if (dueTimeKnown && (due == null || !(j['due'] as String).contains('T'))) {
       throw const FormatException('A deadline time requires a date and clock.');
+    }
+    final windowStart = j['windowStartMinute'] == null ? null
+        : jsonInt(j['windowStartMinute'], max: 1439);
+    final windowEnd = j['windowEndMinute'] == null ? null
+        : jsonInt(j['windowEndMinute'], min: 1, max: 1440);
+    if ((windowStart == null) != (windowEnd == null) ||
+        (windowStart != null && windowStart >= windowEnd!)) {
+      throw const FormatException('A study window requires an ordered start and end.');
+    }
+    final editTargetId = jsonString(field('editTargetId', ''), max: 200, empty: true);
+    final editBaseHash = jsonString(field('editBaseHash', ''), max: 64, empty: true);
+    if (editTargetId.isEmpty != editBaseHash.isEmpty ||
+        (editBaseHash.isNotEmpty && !RegExp(r'^[0-9a-f]{64}$').hasMatch(editBaseHash))) {
+      throw const FormatException('A task edit requires its target and source signature.');
     }
     return StudyTask(
       id: jsonString(j['id'], max: 200),
@@ -126,7 +171,7 @@ class StudyTask {
       due: due == null || dueTimeKnown ? due
           : jsonDate((j['due'] as String).substring(0, 10), dateOnly: true),
       minutes: minutes,
-      kind: TaskKind.values[jsonInt(field('kind', 0), max: 3)],
+      kind: kind,
       difficulty: jsonInt(field('difficulty', 2), min: 1, max: 5),
       weak: jsonBool(field('weak', false)),
       done: jsonBool(field('done', false)),
@@ -142,8 +187,20 @@ class StudyTask {
       reason: jsonString(field('reason', ''), max: 4000, empty: true),
       suggested: jsonBool(field('suggested', false)),
       dueTimeKnown: dueTimeKnown,
+      scheduledFor: j['scheduledFor'] == null ? null
+          : jsonDate(j['scheduledFor'], dateOnly: true),
+      windowStartMinute: windowStart,
+      windowEndMinute: windowEnd,
+      editTargetId: editTargetId,
+      editBaseHash: editBaseHash,
     );
   }
+}
+
+/// Signs the complete canonical record, including actual focus and work estimates.
+Future<String> taskEditHash(StudyTask task) async {
+  final hash = await Sha256().hash(utf8.encode(jsonEncode(task.toJson())));
+  return hash.bytes.map((byte) => byte.toRadixString(16).padLeft(2, '0')).join();
 }
 
 DateTime _calendarJsonDate(dynamic value) {
