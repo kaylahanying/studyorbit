@@ -80,6 +80,7 @@ class StudyAiClient {
     _retainExamFacts(tasks, clauses, now, captureId);
     _retainFocusedReview(tasks, clauses, now, captureId);
     _scheduleRequestedReview(tasks, text, now);
+    _checkSharedWindows(tasks, text);
     if (tasks.length > 2000) {
       _fail('response', 'A study request may contain at most 2,000 occurrences. Shorten the requested range.');
     }
@@ -164,7 +165,7 @@ class StudyAiClient {
 
   void _authorize(bool consent) {
     if (_closed) _fail('closed', 'The AI client is closed.');
-    if (!consent) _fail('consent', 'Allow text-only AI processing before contacting the hosted provider. Photos and audio are never sent.');
+    if (!consent) _fail('consent', 'Allow text-only AI processing before contacting the hosted provider. This request excludes photos and audio.');
   }
 
   Future<Map<String, dynamic>> _request(String operation, Map<String, dynamic> input) async {
@@ -326,7 +327,7 @@ class StudyAiClient {
       }
       groundedQuote = sourceText;
     }
-    if (kind == TaskKind.exam && !hasPositiveIntent(clause, _examIntent)) {
+    if (kind == TaskKind.exam && !hasPositiveIntent(clause, examIntent)) {
       _fail('response', 'An exam event requires a positive exam statement in its own source clause.');
     }
     final moving = _moveIntent.hasMatch(sourceText ?? '');
@@ -339,9 +340,20 @@ class StudyAiClient {
     }
     final studyClause = repeat != null && workClause != null
       ? workClause.split(RegExp(r'\buntil\b|直到|直至', caseSensitive: false)).first : workClause;
-    final requestedDay = studyClause == null ? null : _groundedDate(studyClause, now, moveDestination: moving);
-    final requestedWindow = naturalStudyWindow(studyClause ?? '');
-    final clocks = studyClause == null ? const <int>{} : _clockMinutes(studyClause);
+    final related = studyClause != null && workClauses.length == 1 && !moving &&
+        sourceText != null && sourceText.length <= 4000 && !suggestionOnly
+      ? _relatedTiming(sourceText, studyClause, subject) : null;
+    if (related != null) groundedQuote = sourceText!;
+    final base = related?.anchor ?? studyClause;
+    final correction = related?.correction;
+    final requestedDay = (correction == null ? null : _groundedDate(correction, now)) ??
+      (base == null ? null : _groundedDate(base, now, moveDestination: moving));
+    var requestedWindow = correction == null ? null : naturalStudyWindow(correction);
+    var clocks = correction == null ? const <int>{} : _clockMinutes(correction);
+    if (requestedWindow == null && clocks.isEmpty && base != null) {
+      requestedWindow = naturalStudyWindow(base);
+      clocks = _clockMinutes(base);
+    }
     final requestedClock = clocks.length == 1 ? clocks.single : null;
     if (value['dueTimeKnown'] is! bool) _fail('response', 'The provider omitted deadline precision.');
     final knownTime = value['dueTimeKnown'] as bool;
@@ -360,7 +372,8 @@ class StudyAiClient {
     final event = kind == TaskKind.exam;
     final proposedMinutes = event && value['minutes'] == null
       ? 0 : _integer(value['minutes'], event ? 0 : 5, 240);
-    final statedMinutes = naturalDurationMinutes(workClause ?? clause);
+    final statedMinutes = (correction == null ? null : naturalDurationMinutes(correction)) ??
+      naturalDurationMinutes(workClause ?? clause);
     final minutes = statedMinutes == null ? proposedMinutes : _integer(statedMinutes, event ? 0 : 5, 240);
     final difficulty = _integer(value['difficulty'], 1, 3);
     final review = kind == TaskKind.review || kind == TaskKind.preview;
@@ -498,11 +511,11 @@ class StudyAiClient {
       due.second == 0 && due.millisecond == 0 && due.microsecond == 0;
   }
   static final _reviewIntent = RegExp(r'\b(?:review|revise|revising|reviewing)\b|复习|複習', caseSensitive: false);
-  static final _examIntent = RegExp(r'\b(?:exam|test|quiz)\b|考试|測驗|测验', caseSensitive: false);
   static final _moveIntent = RegExp(r'\b(?:move|reschedule|postpone)\b|改到|移到|推迟|挪到', caseSensitive: false);
   static final _deadlineIntent = RegExp(r'\b(?:due|deadline|submit|hand\s+in|by)\b|截止|交作业|提交|上交', caseSensitive: false);
-  static final _spacedIntent = RegExp(r'\b(?:spaced|each week|every week|weekly|spread|not just the night before)\b|每周|每週|每隔|分散|不要都挤|提前复习', caseSensitive: false);
-  static final _mistakeIntent = RegExp(r'\b(?:wrong again|repeated mistakes?|keep (?:getting|making)|struggl\w*)\b|又.{0,20}错|反复.{0,10}错|总是.{0,10}错', caseSensitive: false);
+  static final _weeklyIntent = RegExp(r'\b(?:weekly|each week|every week|once (?:a|per) week)\b|每周|每週', caseSensitive: false);
+  static final _spacedIntent = RegExp(r'\b(?:spaced|spread|not just the night before)\b|每隔|分散|不要都挤|提前复习', caseSensitive: false);
+  static final _mistakeIntent = RegExp(r'\b(?:wrong again|repeated mistakes?|keep (?:getting|making)|keep missing (?:[\w-]+ ){0,5}(?:questions?|problems?)|struggl\w*)\b|又.{0,20}错|反复.{0,10}错|总是.{0,10}错', caseSensitive: false);
   static List<String> _clauses(String text) => text
     .split(RegExp(r'[。！？!?；;\n]|(?<!\d)\.(?!\d)|，|,(?!\s*\d{4}\b)'))
     .map((part) => part.trim()).where((part) => part.isNotEmpty).toList();
@@ -512,12 +525,17 @@ class StudyAiClient {
       caseSensitive: false).hasMatch(clause) && !_mistakeIntent.hasMatch(clause)) {
       return false;
     }
-    final intent = RegExp(r'\b(?:review|revise|reviewing|revising|exam|test|quiz|homework|worksheet|due|read|finish|move|reschedule|study|wrong|mistakes?)\b|复习|考试|测验|作业|截止|阅读|改到|移到|错', caseSensitive: false);
-    if (!intent.hasMatch(clause)) {
+    if (!_actionIntent.hasMatch(clause)) {
       return !RegExp(r"\b(?:not|no|never|don't|do not|cancel|skip)\b|不要|不用|无需|取消", caseSensitive: false).hasMatch(clause);
     }
-    return hasPositiveIntent(clause, intent);
+    return hasPositiveIntent(clause, _actionIntent);
   }
+
+  static final _actionIntent = RegExp(
+    r'\b(?:review|revise|reviewing|revising|homework|worksheet|due|read|finish|move|reschedule|study|wrong|mistakes?)\b|复习|作业|截止|阅读|改到|移到|错|'
+    '${examIntent.pattern}|${spokenStudy.pattern}',
+    caseSensitive: false,
+  );
 
   static String _question(String source, String zh, String en) =>
     RegExp(r'[\u3400-\u9fff]').hasMatch(source) ? zh : en;
@@ -529,13 +547,64 @@ class StudyAiClient {
   }
 
   static final _workIntent = RegExp(
-    r'\b(?:do|work|study|complete|finish|start|read|write|homework|worksheet|assignment|review|revise|revising|reviewing|revisit|prepare|preparing|preparation|preview)\b|做|写|完成|开始|作业|阅读|复习|複習|预习|預習|备考|准备|準備',
+    r'\b(?:do|work|study|complete|finish|start|read|write|homework|worksheet|assignment|review|revise|revising|reviewing|revisit|prepare|preparing|preparation|preview)\b|做|写|完成|开始|作业|阅读|复习|複習|预习|預習|备考|准备|準備|' + spokenStudy.pattern,
     caseSensitive: false);
 
   static List<String> _studyWorkClauses(String source, String quote, String subject) {
     return _clauses(source).where((part) => !_deadlineIntent.hasMatch(part) &&
-      !hasPositiveIntent(part, _examIntent) && hasPositiveIntent(part, _workIntent) &&
+      !hasPositiveIntent(part, examIntent) && hasPositiveIntent(part, _workIntent) &&
       !_otherSubject(part, subject) && (_mentionsSubject(part, subject) || quote.contains(part))).toList();
+  }
+
+  // Only explicit links can bring timing from outside the task's clause.
+  // Keep the original quote intact and never inherit the other task's duration.
+  static ({String anchor, String? correction})? _relatedTiming(
+      String source, String work, String subject) {
+    final index = source.indexOf(work);
+    if (index < 0 || index != source.lastIndexOf(work)) return null;
+    String? anchor;
+    if (RegExp(r'^(?:同一时间|同一时段|at the same time\b)', caseSensitive: false).hasMatch(work)) {
+      final previous = _clauses(source.substring(0, index)).lastOrNull;
+      if (previous != null && _actionableClause(previous) &&
+          hasPositiveIntent(previous, _workIntent) && !examIntent.hasMatch(previous) &&
+          !_deadlineIntent.hasMatch(previous)) {
+        anchor = previous;
+      }
+    }
+    final rest = source.substring(index + work.length);
+    final rephrase = RegExp(
+      r'^[,，]\s*(?:(?:啊|哦)?(?:不对|说错了)[,，\s]*(?:改成|改为)?|改成|改为|(?:sorry|I mean)[,\s]+)(.+)$',
+      caseSensitive: false,
+    ).firstMatch(rest);
+    final answer = RegExp(r'\nClarification:\s*([^,，\n]+)[,，]\s*(.+)$').firstMatch(rest);
+    // A conflict answer replaces an existing window on the named task.
+    // It cannot supply a missing date to one of several unscheduled requests.
+    final replacesWindow = answer != null && _mentionsSubject(work, subject) &&
+      normalizeSubject(answer[1]!.trim()).toLowerCase() == normalizeSubject(subject).toLowerCase() &&
+      naturalStudyWindow(anchor ?? work) != null;
+    final timing = replacesWindow ? answer[2]! : rephrase?[1];
+    if (timing != null && isStudyTiming(timing)) {
+      return (anchor: anchor ?? work, correction: timing);
+    }
+    return anchor == null ? null : (anchor: anchor, correction: null);
+  }
+
+  static void _checkSharedWindows(List<StudyTask> tasks, String source) {
+    if (tasks.length < 2) return;
+    final totals = <(DateTime, int, int), int>{};
+    for (final task in tasks) {
+      final day = task.scheduledFor;
+      final start = task.windowStartMinute, end = task.windowEndMinute;
+      if (day == null || start == null || end == null || task.suggested) continue;
+      final slot = (day, start, end);
+      final minutes = task.remaining;
+      final total = totals[slot] = (totals[slot] ?? 0) + minutes;
+      if (total > minutes && total > end - start) {
+        throw ClarificationRequired([_question(source,
+          '这段时间只有 ${end - start} 分钟，几项任务共需 $total 分钟。哪一科换个时间？请填“科目，日期和时间段”。',
+          'These tasks need $total minutes in a ${end - start}-minute window. Which should move? Enter the subject, then a comma and a new day and time range.')]);
+      }
+    }
   }
 
   static String _taskClause(String quote, String subject, TaskKind kind) {
@@ -549,7 +618,7 @@ class StudyAiClient {
       _mentionsSubject(clause, subject)).toList();
     final relevant = subjectClauses.isNotEmpty ? subjectClauses : clauses;
     final typed = relevant.where((clause) => kind == TaskKind.exam
-      ? _examIntent.hasMatch(clause)
+      ? examIntent.hasMatch(clause)
       : kind == TaskKind.homework ? _deadlineIntent.hasMatch(clause) : _reviewIntent.hasMatch(clause)).toList();
     return typed.length == 1 ? typed.single : relevant.length == 1 ? relevant.single : quote;
   }
@@ -625,7 +694,7 @@ class StudyAiClient {
     caseSensitive: false);
 
   static int? _statedRepeatDays(String clause) {
-    if (RegExp(r'\b(?:weekly|each week|every week)\b|每周|每週', caseSensitive: false).hasMatch(clause)) return 7;
+    if (_weeklyIntent.hasMatch(clause)) return 7;
     final every = RegExp(r'\bevery\s+([\w -]+?)\s+(days?|weeks?)\b|每(?:隔)?([零〇一二两三四五六七八九十百\d]+)(天|周|週)',
       caseSensitive: false).firstMatch(clause);
     if (every == null) return null;
@@ -639,7 +708,7 @@ class StudyAiClient {
     final goal = _examBoundary(source, now, subject: subject);
     if (goal == null || !goal.isAfter(_dateOnly(now))) return false;
     final clauses = _clauses(source);
-    final exams = clauses.where((clause) => hasPositiveIntent(clause, _examIntent) &&
+    final exams = clauses.where((clause) => hasPositiveIntent(clause, examIntent) &&
       _actionableClause(clause) && naturalDate(clause, now)?.isAfter(_dateOnly(now)) == true).toList();
     if (!exams.any((clause) => normalizeSubject(_examSubject(clause, const [])).toLowerCase() ==
         normalizeSubject(subject).toLowerCase())) {
@@ -722,7 +791,7 @@ class StudyAiClient {
   static DateTime? _examBoundary(String source, DateTime now, {String? subject}) {
     DateTime? result;
     for (final clause in _clauses(source)) {
-      if (!hasPositiveIntent(clause, _examIntent) || !_actionableClause(clause)) continue;
+      if (!hasPositiveIntent(clause, examIntent) || !_actionableClause(clause)) continue;
       if (subject != null && !_mentionsSubject(clause, subject)) continue;
       final date = naturalDate(clause, now);
       if (date == null || date.isBefore(_dateOnly(now))) continue;
@@ -740,6 +809,8 @@ class StudyAiClient {
     final english = RegExp(r"(?:my\s+|a\s+|an\s+|the\s+|there'?s\s+a\s+)?([a-z][a-z -]*?)\s+(?:exam|test|quiz)\b",
       caseSensitive: false).firstMatch(clause);
     if (english != null) return english[1]!.trim();
+    final spoken = spokenExam.firstMatch(clause);
+    if (spoken != null) return spoken[1]!;
     final chinese = RegExp(r'([\u3400-\u9fff]{1,12})(?:考试|测验)').firstMatch(clause);
     if (chinese != null) {
       return chinese[1]!.replaceFirst(RegExp(r'^.*(?:后|天|周|有|的)'), '').trim();
@@ -749,7 +820,7 @@ class StudyAiClient {
 
   static void _retainExamFacts(List<StudyTask> tasks, List<String> clauses, DateTime now, String captureId) {
     for (final clause in clauses) {
-      if (!hasPositiveIntent(clause, _examIntent) || !_actionableClause(clause)) continue;
+      if (!hasPositiveIntent(clause, examIntent) || !_actionableClause(clause)) continue;
       final date = naturalDate(clause, now);
       if (date == null || date.isBefore(_dateOnly(now))) continue;
       final subject = _examSubject(clause, tasks);
@@ -772,11 +843,12 @@ class StudyAiClient {
 
   static void _retainFocusedReview(List<StudyTask> tasks, List<String> clauses, DateTime now, String captureId) {
     for (final clause in clauses) {
-      if (!_mistakeIntent.hasMatch(clause) || !_actionableClause(clause)) continue;
+      if (!hasPositiveIntent(clause, _mistakeIntent) || !_actionableClause(clause)) continue;
       if (tasks.any((task) => task.kind == TaskKind.review && task.sourceQuote.contains(clause))) continue;
       final exams = tasks.where((task) => task.kind == TaskKind.exam).toList();
       if (exams.length != 1) continue;
       final subject = exams.single.subject;
+      if (_otherSubject(clause, subject)) continue;
       tasks.add(StudyTask(id: _id(), title: _question(clause, '$subject：复习反复出错的题目', '$subject: review repeated mistakes'),
         subject: subject, kind: TaskKind.review, due: null, minutes: 30, remainingSeconds: 1800,
         suggested: true, sourceCaptureId: captureId, sourceQuote: clause,
@@ -787,7 +859,7 @@ class StudyAiClient {
   }
 
   static void _scheduleRequestedReview(List<StudyTask> tasks, String source, DateTime now) {
-    if (!_spacedIntent.hasMatch(source)) return;
+    if (!_spacedIntent.hasMatch(source) && !_weeklyIntent.hasMatch(source)) return;
     final groups = <String, List<int>>{};
     for (var i = 0; i < tasks.length; i++) {
       final task = tasks[i];

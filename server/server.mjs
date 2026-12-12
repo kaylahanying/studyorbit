@@ -34,24 +34,56 @@ function json(response, status, body) {
   response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
   response.end(JSON.stringify(body));
 }
+async function readChunks(request, max, tooLarge) {
+  const declared = request.headers['content-length'];
+  if (declared !== undefined && (!/^\d+$/u.test(declared) || Number(declared) > max)) fail(413, 'input', tooLarge);
+  const chunks = [];
+  let length = 0;
+  for await (const chunk of request.iterator({ destroyOnReturn: false })) {
+    length += chunk.length;
+    if (length > max) fail(413, 'input', tooLarge);
+    chunks.push(chunk);
+  }
+  return chunks;
+}
 async function readJson(request, max = MAX_BODY) {
   if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/iu.test(request.headers['content-type'] || '') ||
       (request.headers['content-encoding'] && request.headers['content-encoding'] !== 'identity')) {
     fail(415, 'media', 'Send UTF-8 JSON only. Images, audio, uploads, and compressed requests are not accepted.');
   }
-  const declared = request.headers['content-length'];
-  if (declared !== undefined && (!/^\d+$/u.test(declared) || Number(declared) > max)) fail(413, 'input', 'The study context is too large.');
-  const chunks = [];
-  let length = 0;
-  for await (const chunk of request.iterator({ destroyOnReturn: false })) {
-    length += chunk.length;
-    if (length > max) fail(413, 'input', 'The study context is too large.');
-    chunks.push(chunk);
-  }
+  const chunks = await readChunks(request, max, 'The study context is too large.');
   let text;
-  try { text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, length)); }
+  try { text = new TextDecoder('utf-8', { fatal: true }).decode(chunks.length === 1 ? chunks[0] : Buffer.concat(chunks)); }
   catch { fail(400, 'input', 'Send valid UTF-8 JSON.'); }
   return parseJson(text);
+}
+async function readAudio(request, model) {
+  if (request.headers['x-audio-consent'] !== 'once' || request.headers['x-speech-model'] !== model) {
+    fail(400, 'consent', 'Allow transcription of this recording before sending it.');
+  }
+  if (request.headersDistinct['content-type']?.length !== 1 ||
+      request.headers['content-type'].toLowerCase() !== 'audio/wav' ||
+      (request.headers['content-encoding'] ?? 'identity') !== 'identity') {
+    fail(415, 'media', 'Send an uncompressed WAV recording.');
+  }
+  const bytesPerSecond = 16000 * 2;
+  const chunks = await readChunks(request, 44 + 30 * bytesPerSecond, 'Record at most 30 seconds of audio.');
+  const audio = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+  const dataSize = audio.length - 44;
+  if (dataSize < bytesPerSecond / 4 || dataSize % 2 !== 0) {
+    fail(400, 'input', 'Send complete audio samples lasting at least 0.25 seconds.');
+  }
+  // Only the canonical 44-byte PCM header, without metadata or extra chunks.
+  const header = audio.subarray(0, 44);
+  if (header.toString('latin1', 0, 4) !== 'RIFF' || header.readUInt32LE(4) !== audio.length - 8 ||
+      header.toString('latin1', 8, 16) !== 'WAVEfmt ' || header.readUInt32LE(16) !== 16 ||
+      header.readUInt16LE(20) !== 1 || header.readUInt16LE(22) !== 1 ||
+      header.readUInt32LE(24) !== 16000 || header.readUInt32LE(28) !== bytesPerSecond ||
+      header.readUInt16LE(32) !== 2 || header.readUInt16LE(34) !== 16 ||
+      header.toString('latin1', 36, 40) !== 'data' || header.readUInt32LE(40) !== dataSize) {
+    fail(400, 'input', 'Send a mono 16 kHz, 16-bit PCM WAV recording.');
+  }
+  return audio;
 }
 function assertOrigin(request, config, write = false) {
   if (request.headers.host !== new URL(config.origin).host ||
@@ -75,6 +107,7 @@ function status(config, store, session) {
   return {
     authenticated: Boolean(session), configured: config.configured,
     requiresInvite: !config.autoSession, provider: config.provider, model: config.model,
+    speechProvider: config.speechProvider, speechModel: config.speechModel,
     remaining: store.remaining(session), dailyLimit: config.dailyLimit,
     ...(session ? { csrfToken: store.csrf(session.token) } : {}),
     ...(!config.configured ? { error: 'Hosted study AI is not configured. Manual tasks remain available.' } : {}),
@@ -130,7 +163,7 @@ export async function createStudyServer(config, { fetcher } = {}) {
     try {
       assertOrigin(request, config);
       const path = request.url.split('?')[0];
-      if (path !== '/api/session' && path !== '/api/ai') {
+      if (path !== '/api/session' && path !== '/api/ai' && path !== '/api/transcribe') {
         if (path.startsWith('/api/')) fail(404, 'route', 'Route not found.');
         await staticFile(request, response, config, assetsRoot);
         return;
@@ -162,10 +195,15 @@ export async function createStudyServer(config, { fetcher } = {}) {
         response.setHeader('Set-Cookie', cookie(config));
         response.setHeader('Clear-Site-Data', '"cache"');
         json(response, 200, status(config, store, null));
-      } else if (path === '/api/ai' && request.method === 'POST') {
+      } else if (request.method === 'POST') {
         requireCsrf(request, session, store);
-        if (!config.configured) fail(503, 'configuration', 'Hosted study AI is unavailable. Manual tasks remain available.');
-        const { operation, input } = validateAiRequest(await readJson(request));
+        const speech = path === '/api/transcribe';
+        if (speech && !config.speechKey) fail(503, 'configuration', 'Voice transcription is unavailable. Type your notes instead.');
+        if (!speech && !config.configured) fail(503, 'configuration', 'Hosted study AI is unavailable. Manual tasks remain available.');
+        const { operation, input } = speech
+          ? { operation: 'transcribe', input: await readAudio(request, config.speechModel) }
+          : validateAiRequest(await readJson(request));
+        if (response.destroyed) return;
         reservation = store.reserve(session);
         controller = new AbortController();
         controllers.add(controller);

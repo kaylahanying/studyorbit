@@ -91,6 +91,26 @@ void main() {
     expect(naturalDate('tonight', now), dayOnly(now));
   });
 
+  test('spoken evening, half hours and a subject after 考 keep distinct meanings', () {
+    expect(naturalDate('明晚看物理', DateTime(2026, 12, 31)), DateTime(2027, 1, 1));
+    for (final text in ['明晚7点到7点半', '明天晚上七点到七点半']) {
+      final window = naturalStudyWindow(text)!;
+      expect([window.startMinute, window.endMinute], [1140, 1170]);
+    }
+    final study = parseDrafts('明晚花半小时看物理', now).single;
+    expect(study.kind, TaskKind.review);
+    expect(study.scheduledFor, DateTime(2026, 12, 21));
+    expect(study.due, isNull);
+    final exam = parseDrafts('30天后考生物', now).single;
+    expect(exam.kind, TaskKind.exam);
+    expect(exam.due, DateTime(2027, 1, 19));
+    expect(parseDrafts('明晚不考数学', now), isEmpty);
+    for (final text in ['明天备考数学', '思考物理题', '参考生物作业']) {
+      expect(hasPositiveIntent(text, examIntent), isFalse);
+    }
+    expect(spokenStudy.hasMatch('看电影，明天有数学课'), isFalse);
+  });
+
   test('negation applies to the mentioned action, not unrelated positive intent', () {
     final exam = RegExp(r'考试|\bexam\b', caseSensitive: false);
     final review = RegExp(r'复习|\breview\b', caseSensitive: false);

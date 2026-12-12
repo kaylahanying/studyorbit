@@ -23,6 +23,23 @@ const naturalSubjectAliases = {
   'Chinese': ['语文', '語文', 'chinese'],
 };
 
+final _chineseSubjects = naturalSubjectAliases.values
+    .expand((names) => names)
+    .where((name) => RegExp(r'[\u3400-\u9fff]').hasMatch(name))
+    .join('|');
+
+// In speech the subject can follow 考. Bare 考 also occurs in 备考 and 思考.
+final spokenExam = RegExp('(?<![备備思参參])考\\s*($_chineseSubjects)');
+final examIntent = RegExp(
+  r'\b(?:exam|test|quiz)\b|考试|考試|測驗|测验|' + spokenExam.pattern,
+  caseSensitive: false,
+);
+
+final spokenStudy = RegExp(
+  '(?:看|(?<![阅閱])[读讀]|背)(?=(?:(?:$_number|半)(?:个|個)?(?:小时|小時|分钟|分鐘))?'
+  '(?:$_chineseSubjects|单词|單詞|课本|课文|笔记|教材))',
+);
+
 String? _clarificationSubject(String text) {
   final value = text.trim().toLowerCase();
   for (final entry in naturalSubjectAliases.entries) {
@@ -58,28 +75,30 @@ String? clarifiedStudyQuote(String source, {String? quote, String? subject}) {
     return null;
   }
   final details = fragments.skip(1).join(',');
-  if (details.trim().isNotEmpty) {
-    // Only temporal vocabulary is permitted after the exact subject fragment.
-    // In particular, "Math, Physics exam tomorrow" cannot inherit review intent.
-    final residue = details.replaceAll(
+  if (details.trim().isNotEmpty && !isStudyTiming(details)) return null;
+  return source;
+}
+
+/// Only temporal vocabulary can update a prior request without naming a new
+/// task. In particular, "Math, Physics exam tomorrow" must not link the two.
+bool isStudyTiming(String details) {
+  final residue = details
+    .replaceAll(
       RegExp(
         r'\b(?:today|tomorrow|tonight|yesterday|now|next|this|on|at|in|for|from|to|until|after|before|later|of|an?|and|the|half|quarter|evening|morning|afternoon|days?|weeks?|hours?|hrs?|minutes?|mins?|am|pm|monday|tuesday|wednesday|thursday|friday|saturday|sunday|january|february|march|april|may|june|july|august|september|october|november|december)\b|'
         '$_number|'
-        r'今天|今日|明天|后天|後天|今晚|现在|現在|开始|開始|晚上|晚间|晚間|早上|上午|早晨|下午|星期|礼拜|禮拜|分钟|分鐘|小时|小時|点|點|刻钟|刻鐘|下下|下|本|这|這|周|週|日|天|年|月|号|號|半|个|個|后|後|前|在|从|從|到|至|用|共',
+        r'今天|今日|明天|明晚|后天|後天|今晚|现在|現在|开始|開始|晚上|晚间|晚間|早上|上午|早晨|下午|星期|礼拜|禮拜|分钟|分鐘|小时|小時|点|點|刻钟|刻鐘|下下|下|本|这|這|周|週|日|天|年|月|号|號|半|个|個|后|後|前|在|从|從|到|至|用|共',
         caseSensitive: false,
       ),
       '',
-    ).replaceAll(RegExp(r'[\s,，.。:/–—-]+'), '');
-    if (residue.isNotEmpty) return null;
-    final dates = naturalDates(details, DateTime(2000, 1, 3));
-    if (dates.map((m) => m.date).toSet().length > 1 ||
-        (dates.isEmpty && naturalDurationMinutes(details) == null &&
-            naturalStudyWindow(details) == null &&
-            !RegExp(r'\b\d{1,2}:\d{2}\b').hasMatch(details))) {
-      return null;
-    }
-  }
-  return source;
+    )
+    .replaceAll(RegExp(r'[\s,，.。:/–—-]+'), '');
+  if (residue.isNotEmpty) return false;
+  final dates = naturalDates(details, DateTime(2000, 1, 3));
+  if (dates.isNotEmpty) return dates.map((m) => m.date).toSet().length == 1;
+  return naturalDurationMinutes(details) != null ||
+      naturalStudyWindow(details) != null ||
+      RegExp(r'\b\d{1,2}:\d{2}\b').hasMatch(details);
 }
 
 const _smallNumbers = {
@@ -238,12 +257,12 @@ List<NaturalDateMention> naturalDates(String text, DateTime now) {
     final n = naturalCardinal(m[1]!);
     return n == null ? null : _day(now, n * (m[2] == '天' || m[2] == '日' ? 1 : 7) * (m[3] == '前' ? -1 : 1));
   });
-  collect(RegExp(r'\b(?:(?:the\s+)?day after tomorrow|(?:the\s+)?day before yesterday|tomorrow|yesterday|today|tonight|now)\b|大后天|大後天|后天|後天|明天|今天|今日|今晚|昨天|昨日|前天|现在(?:开始)?|現在(?:開始)?', caseSensitive: false), (m) {
+  collect(RegExp(r'\b(?:(?:the\s+)?day after tomorrow|(?:the\s+)?day before yesterday|tomorrow|yesterday|today|tonight|now)\b|大后天|大後天|后天|後天|明天|明晚|今天|今日|今晚|昨天|昨日|前天|现在(?:开始)?|現在(?:開始)?', caseSensitive: false), (m) {
     final value = m[0]!.toLowerCase();
     if (value.contains('after tomorrow') || value == '后天' || value == '後天') return _day(now, 2);
     if (value == '大后天' || value == '大後天') return _day(now, 3);
     if (value.contains('before yesterday') || value == '前天') return _day(now, -2);
-    if (value == 'tomorrow' || value == '明天') return _day(now, 1);
+    if (value == 'tomorrow' || value == '明天' || value == '明晚') return _day(now, 1);
     if (value == 'yesterday' || value == '昨天' || value == '昨日') return _day(now, -1);
     return _day(now);
   });
@@ -316,6 +335,7 @@ bool hasPositiveIntent(String text, RegExp intent) => intent.allMatches(text).an
 
 /// Explicit requested study windows in local minutes; no default window.
 NaturalStudyWindow? naturalStudyWindow(String text) {
+  text = text.replaceAll(RegExp(r'(?<=[\d一二两兩三四五六七八九十])[点點时時]半'), ':30');
   final range = RegExp(r'(?<![\d/])(\d{1,2}|[一二两兩三四五六七八九十]+)(?::(\d{2})|[点點时時])?\s*(am|pm)?\s*(?:-|–|—|to|until|至|到)\s*(\d{1,2}|[一二两兩三四五六七八九十]+)(?::(\d{2})|[点點时時])?\s*(am|pm)?(?![\d/])', caseSensitive: false).firstMatch(text);
   if (range != null && (range[2] != null || range[3] != null ||
       range[5] != null || range[6] != null || RegExp(r'[点點时時]').hasMatch(range[0]!))) {
@@ -326,7 +346,7 @@ NaturalStudyWindow? naturalStudyWindow(String text) {
       if (period == 'am' || period == 'pm') {
         if (h < 1 || h > 12) return null;
         h = h % 12 + (period == 'pm' ? 12 : 0);
-      } else if (h < 12 && RegExp(r'\bevening\b|晚上|晚间|晚間', caseSensitive: false).hasMatch(text)) {
+      } else if (h < 12 && RegExp(r'\b(?:evening|tonight)\b|晚上|晚间|晚間|今晚|明晚', caseSensitive: false).hasMatch(text)) {
         h += 12;
       }
       return h * 60 + m;
@@ -339,7 +359,7 @@ NaturalStudyWindow? naturalStudyWindow(String text) {
   }
   final named = <NaturalStudyWindow>[];
   for (final entry in [
-    (RegExp(r'\b(?:evening|tonight)\b|晚上|晚间|晚間|今晚', caseSensitive: false), const NaturalStudyWindow(1080, 1320)),
+    (RegExp(r'\b(?:evening|tonight)\b|晚上|晚间|晚間|今晚|明晚', caseSensitive: false), const NaturalStudyWindow(1080, 1320)),
     (RegExp(r'\bmorning\b|早上|上午|早晨', caseSensitive: false), const NaturalStudyWindow(480, 720)),
     (RegExp(r'\bafternoon\b|下午', caseSensitive: false), const NaturalStudyWindow(720, 1080)),
   ]) {

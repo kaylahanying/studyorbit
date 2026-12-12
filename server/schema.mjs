@@ -25,6 +25,7 @@ const text = (max, empty = false) => value => {
       /data:(?:image|audio|video|application)\/|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|\bBearer\s+[A-Za-z0-9._-]{12,}|\bsk-[A-Za-z0-9_-]{16,}/iu.test(value)) reject();
   return value;
 };
+export const validateTranscript = text(8000);
 const integer = (min, max) => value => {
   if (!Number.isSafeInteger(value) || value < min || value > max) reject();
   return value;

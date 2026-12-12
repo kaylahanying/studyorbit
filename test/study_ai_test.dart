@@ -844,6 +844,89 @@ void main() {
     expect(task.scheduledFor, DateTime(2026, 11, 20));
   });
 
+  group('spoken calendar requests', () {
+    final monday = DateTime(2026, 12, 21, 15);
+    Map<String, dynamic> review(String subject, String quote,
+        {String day = '2026-12-22', int start = 1080, int end = 1320}) =>
+      generatedTask()..addAll({
+        'title': '$subject review', 'subject': subject, 'kind': 'revision',
+        'dueAt': null, 'dueTimeKnown': false, 'scheduledFor': day,
+        'windowStartMinute': start, 'windowEndMinute': end, 'sourceQuote': quote,
+      });
+    Future<List<StudyTask>> fromVoice(String text, List<Map<String, dynamic>> tasks) =>
+      extract(clientFor((_) => {'tasks': tasks, 'questions': []}), text: text, at: monday);
+
+    test('colloquial exam and tomorrow evening review survive year rollover', () async {
+      const text = '30天后考生物，明晚复习生物半小时。';
+      final tasks = await fromVoice(text, [
+        generatedTask()..addAll({
+          'title': '生物考试', 'subject': '生物', 'kind': 'exam', 'minutes': 0,
+          'dueAt': '2027-01-20', 'dueTimeKnown': false, 'sourceQuote': '30天后考生物',
+        }),
+        review('生物', '明晚复习生物半小时'),
+      ]);
+      expect(tasks, hasLength(2));
+      expect(tasks.first.due, DateTime(2027, 1, 20));
+      expect(tasks.last.scheduledFor, DateTime(2026, 12, 22));
+      expect(tasks.last.minutes, 30);
+      expect(tasks.last.due, isNull);
+    });
+
+    test('last timing correction replaces both day and duration, never another subject', () async {
+      const text = '明晚复习数学40分钟，啊不对，改成后天晚上20分钟。';
+      final moved = review('Math', '明晚复习数学40分钟', day: '2026-12-23');
+      final task = (await fromVoice(text, [moved])).single;
+      expect(task.sourceQuote, text);
+      expect(task.minutes, 20);
+      expect(task.scheduledFor, DateTime(2026, 12, 23));
+      expect(task.editTargetId, isEmpty);
+      await expectLater(fromVoice(text, [review('Math', text)]), responseError);
+      await expectLater(fromVoice('明晚复习数学40分钟，改成后天看物理20分钟。', [moved]), responseError);
+    });
+
+    test('past and negated history do not erase a positive physics request', () async {
+      const text = '昨天历史已经考完了，不用再复习历史了，明晚花半小时看物理。';
+      final task = (await fromVoice(text, [review('物理', '明晚花半小时看物理')])).single;
+      expect(task.subject, '物理');
+      expect(task.scheduledFor, DateTime(2026, 12, 22));
+      expect(task.minutes, 30);
+    });
+
+    test('once a week ties repeated mistakes to one future exam but never overrides cadence', () async {
+      const quote = 'I keep missing stoichiometry problems. Can we work on that once a week until the exam?';
+      const text = 'My chemistry exam is in three weeks. $quote';
+      final item = review('Chemistry', quote, day: '2026-12-21')..addAll({
+        'origin': 'suggested', 'repeatEveryDays': 7, 'repeatUntil': '2027-01-11',
+        'windowStartMinute': null, 'windowEndMinute': null,
+      });
+      final tasks = await fromVoice(text, [item]);
+      final sessions = tasks.where((t) => t.kind == TaskKind.review);
+      expect(sessions.map((t) => t.scheduledFor), [
+        DateTime(2026, 12, 21), DateTime(2026, 12, 28), DateTime(2027, 1, 4),
+      ]);
+      expect(sessions.every((t) => t.suggested && t.due == null), isTrue);
+      expect(tasks.singleWhere((t) => t.kind == TaskKind.exam).due, DateTime(2027, 1, 11));
+      await expectLater(fromVoice(text, [{...item, 'repeatEveryDays': 1}]), responseError);
+      final foreign = await fromVoice('My chemistry exam is in three weeks. I keep missing math problems.', []);
+      expect(foreign.single.kind, TaskKind.exam);
+    });
+
+    test('an overfilled explicit window asks first and honors only the named correction', () async {
+      const math = '明天晚上7点到7点半复习数学';
+      const english = '同一时间还想背半小时英语单词';
+      const text = '$math，$english。';
+      final a = review('数学', math, start: 1140, end: 1170);
+      final b = review('英语', english, start: 1140, end: 1170);
+      await expectLater(fromVoice(text, [a, b]), throwsA(isA<ClarificationRequired>()
+        .having((e) => e.questions.single, 'conflict', contains('60'))));
+      final later = review('英语', english, start: 1200, end: 1230);
+      final tasks = await fromVoice('$text\nClarification: 英语，明晚八点到八点半', [a, later]);
+      expect(tasks.map((t) => t.windowStartMinute), [1140, 1200]);
+      expect(tasks.map((t) => t.windowEndMinute), [1170, 1230]);
+      await expectLater(fromVoice('$text\nClarification: 物理，明晚八点到八点半', [a, later]), responseError);
+    });
+  });
+
   test('AI order excludes exam events, other study days and expired windows', () async {
     final tasks = [
       localTask('ready'),

@@ -20,7 +20,8 @@ import AVFoundation
     speechChannel = channel
     let speech = OfflineSpeech(
       onTranscript: { [weak channel] text in channel?.invokeMethod("partialResult", arguments: text) },
-      onListening: { [weak channel] in channel?.invokeMethod("listening", arguments: nil) }
+      onListening: { [weak channel] limit in channel?.invokeMethod("listening", arguments: Int(limit)) },
+      onProcessing: { [weak channel] in channel?.invokeMethod("processing", arguments: nil) }
     )
     offlineSpeech = speech
     channel.setMethodCallHandler { [weak speech] call, result in
@@ -30,7 +31,7 @@ import AVFoundation
       switch call.method {
       case "recognize": speech.recognize(result)
       case "stop": speech.stop(); result(nil)
-      case "cancel": speech.finish(nil); result(nil)
+      case "cancel": speech.cancel(); result(nil)
       case "openSettings":
         if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
         result(nil)
@@ -42,62 +43,102 @@ import AVFoundation
 
 /// Refuses recognition unless Apple confirms on-device support for this locale.
 private final class OfflineSpeech {
-  private var engine = AVAudioEngine()
+  private enum End: String { case stopped, limit, interrupted, engine }
+  private static let recordingLimit: TimeInterval = 50 // Apple asks legacy clients to plan for a 60s ceiling.
+  private static let finalizationLimit: TimeInterval = 5
+
+  private var engine: AVAudioEngine?
   private var request: SFSpeechAudioBufferRecognitionRequest?
   private var task: SFSpeechRecognitionTask?
   private var reply: FlutterResult?
   private var recognizer: SFSpeechRecognizer?
   private var tapped = false
   private var timeout: DispatchWorkItem?
-  private var observer: NSObjectProtocol?
+  private var observers: [NSObjectProtocol] = []
   private var sessionID: UUID?
+  private var recordingEnd: End?
+  private var audioActive = false
   private var lastTranscript = ""
   private let onTranscript: (String) -> Void
-  private let onListening: () -> Void
-  init(onTranscript: @escaping (String) -> Void, onListening: @escaping () -> Void) {
+  private let onListening: (TimeInterval) -> Void
+  private let onProcessing: () -> Void
+
+  init(
+    onTranscript: @escaping (String) -> Void,
+    onListening: @escaping (TimeInterval) -> Void,
+    onProcessing: @escaping () -> Void
+  ) {
     self.onTranscript = onTranscript
     self.onListening = onListening
-    observer = NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in self?.finish(nil) }
+    self.onProcessing = onProcessing
+    let center = NotificationCenter.default
+    observers = [
+      center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+        self?.endRecording(.interrupted)
+      },
+      center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+        guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+              AVAudioSession.InterruptionType(rawValue: raw) == .began else { return }
+        self?.endRecording(.interrupted)
+      },
+      center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] note in
+        guard let self = self, self.audioActive,
+              let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+              AVAudioSession.RouteChangeReason(rawValue: raw) == .oldDeviceUnavailable else { return }
+        self.endRecording(.interrupted)
+      },
+    ]
   }
-  deinit { if let observer = observer { NotificationCenter.default.removeObserver(observer) } }
+
+  deinit { observers.forEach { NotificationCenter.default.removeObserver($0) } }
   func recognize(_ result: @escaping FlutterResult) {
     guard reply == nil else { result(FlutterError(code: "busy", message: "Speech recognition is already running.", details: nil)); return }
     reply = result
     let id = UUID()
     sessionID = id
     lastTranscript = ""
-    SFSpeechRecognizer.requestAuthorization { [weak self] status in
+    AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
       DispatchQueue.main.async {
         guard let self = self, self.sessionID == id else { return }
-        guard status == .authorized else {
-          self.fail("Speech recognition is not allowed. Enable Speech Recognition for this app in Settings.", code: "permission_denied"); return
+        guard granted else {
+          self.fail("Microphone access is not allowed. Enable Microphone for this app in Settings.", code: "permission_denied")
+          return
         }
-        AVAudioSession.sharedInstance().requestRecordPermission { granted in
-          DispatchQueue.main.async {
-            guard self.sessionID == id else { return }
-            if granted { self.start(id) } else { self.fail("Microphone access is not allowed. Enable Microphone for this app in Settings.", code: "permission_denied") }
-          }
-        }
+        self.start(id)
       }
     }
   }
   private func start(_ id: UUID) {
-    // Prefer an installed English locale, including the device's regional model.
-    var locales = [Locale.current.identifier, "en-US", "en-GB"]
-    locales = locales.filter { Locale(identifier: $0).languageCode == "en" }
-    guard let recognizer = locales.compactMap({ SFSpeechRecognizer(locale: Locale(identifier: $0)) }).first(where: { $0.supportsOnDeviceRecognition }) else {
-      fail("An English on-device speech model is unavailable. Enable English dictation in Settings > General > Keyboard, allow its language files to download, then try again. You can also type your tasks.", code: "offline_unavailable"); return
+    SFSpeechRecognizer.requestAuthorization { [weak self] status in
+      DispatchQueue.main.async {
+        guard let self = self, self.sessionID == id else { return }
+        guard status == .authorized else {
+          self.fail("Speech recognition is not allowed. Enable Speech Recognition for this app in Settings.", code: "permission_denied")
+          return
+        }
+        self.startRecording(id)
+      }
+    }
+  }
+
+  private func startRecording(_ id: UUID) {
+    // Prefer a ready on-device English locale, including the device's regional model.
+    let locales = [Locale.current, Locale(identifier: "en-US"), Locale(identifier: "en-GB")]
+    guard let recognizer = locales.lazy.filter({ $0.languageCode == "en" })
+      .compactMap({ SFSpeechRecognizer(locale: $0) })
+      .first(where: { $0.supportsOnDeviceRecognition && $0.isAvailable }) else {
+      fail("An English on-device speech model is unavailable. Enable English dictation in Settings > General > Keyboard or type your tasks.", code: "offline_unavailable")
+      return
     }
     self.recognizer = recognizer
     do {
-      engine = AVAudioEngine()
+      let engine = AVAudioEngine()
+      self.engine = engine
       let session = AVAudioSession.sharedInstance()
-      try session.setCategory(.record, mode: .measurement, options: .duckOthers)
-      try session.setActive(true, options: .notifyOthersOnDeactivation)
+      try session.setCategory(.record, mode: .measurement)
+      try session.setActive(true)
+      audioActive = true
       let request = SFSpeechAudioBufferRecognitionRequest()
-      request.requiresOnDeviceRecognition = true
-      request.shouldReportPartialResults = true
-      request.taskHint = .dictation
       self.request = request
       let input = engine.inputNode
       let format = input.outputFormat(forBus: 0)
@@ -106,59 +147,107 @@ private final class OfflineSpeech {
       }
       input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in request.append(buffer) }
       tapped = true
-      task = recognizer.recognitionTask(with: request) { [weak self] response, error in
-        DispatchQueue.main.async {
-          guard let self = self, self.sessionID == id else { return }
-          if let response = response {
-            let text = response.bestTranscription.formattedString
-            if !text.isEmpty {
-              self.lastTranscript = text
-              self.onTranscript(text)
-            }
-            if response.isFinal { self.finish(text); return }
+      startRecognition(request, with: recognizer, id: id)
+      engine.prepare()
+      try engine.start()
+      onListening(Self.recordingLimit)
+      deadline(id, after: Self.recordingLimit) { $0.endRecording(.limit) }
+    } catch { fail("Unable to start the microphone: \(error.localizedDescription). Check microphone permissions and try again.") }
+  }
+
+  private func startRecognition(_ request: SFSpeechAudioBufferRecognitionRequest, with recognizer: SFSpeechRecognizer, id: UUID) {
+    request.requiresOnDeviceRecognition = true
+    request.shouldReportPartialResults = true
+    request.taskHint = .dictation
+    task = recognizer.recognitionTask(with: request) { [weak self] response, error in
+      DispatchQueue.main.async {
+        guard let self = self, self.sessionID == id else { return }
+        if let response = response {
+          let text = response.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+          if response.isFinal {
+            self.deliver(text.isEmpty ? self.lastTranscript : text, final: !text.isEmpty)
+            return
           }
-          if let error = error {
-            if !self.lastTranscript.isEmpty { self.finish(self.lastTranscript) }
-            else { self.fail("Speech recognition failed: \(error.localizedDescription). Try again or type your tasks.") }
+          if !text.isEmpty {
+            self.lastTranscript = text
+            self.onTranscript(text)
+          }
+        }
+        if let error = error {
+          let message = "Speech recognition failed: \(error.localizedDescription). Try again or type your tasks."
+          if self.recordingEnd != nil || !self.lastTranscript.isEmpty {
+            self.deliver(self.lastTranscript, final: false, message: message)
+          } else {
+            self.fail(message)
           }
         }
       }
-      engine.prepare()
-      try engine.start()
-      onListening()
-      let timeout = DispatchWorkItem { [weak self] in self?.stop() }
-      self.timeout = timeout
-      DispatchQueue.main.asyncAfter(deadline: .now() + 45, execute: timeout)
-    } catch { fail("Unable to start the microphone: \(error.localizedDescription). Check microphone permissions and try again.") }
-  }
-  func stop() {
-    guard reply != nil else { return }
-    guard request != nil else { finish(nil); return }
-    let id = sessionID
-    engine.stop()
-    request?.endAudio()
-    timeout?.cancel()
-    let timeout = DispatchWorkItem { [weak self] in
-      guard let self = self, self.sessionID == id else { return }
-      if !self.lastTranscript.isEmpty { self.finish(self.lastTranscript) }
-      else { self.fail("No speech was recognized. Try again and speak clearly.") }
     }
-    self.timeout = timeout
-    DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: timeout)
   }
-  func finish(_ value: Any?) {
+
+  private func deadline(_ id: UUID, after seconds: TimeInterval, perform: @escaping (OfflineSpeech) -> Void) {
+    timeout?.cancel()
+    let work = DispatchWorkItem { [weak self] in
+      guard let self = self, self.sessionID == id else { return }
+      perform(self)
+    }
+    timeout = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
+  }
+
+  func stop() { endRecording(.stopped) }
+  func cancel() { finish(nil) }
+
+  private func endRecording(_ end: End) {
+    guard let id = sessionID, recordingEnd == nil else { return }
+    recordingEnd = end
+    guard let request = request else { deliver("", final: false); return }
+    stopMicrophone()
+    onProcessing()
+    request.endAudio()
+    self.request = nil
+    deadline(id, after: Self.finalizationLimit) { $0.deliver($0.lastTranscript, final: false) }
+  }
+
+  private func stopMicrophone() {
+    engine?.stop()
+    if tapped {
+      engine?.inputNode.removeTap(onBus: 0)
+      tapped = false
+    }
+    engine = nil
+    if audioActive {
+      try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+      audioActive = false
+    }
+  }
+
+  private func deliver(_ text: String, final: Bool, message: String? = nil) {
+    var value = [
+      "text": text,
+      "quality": final ? "final" : "incomplete",
+      "end": (recordingEnd ?? .engine).rawValue,
+    ]
+    if let message = message { value["message"] = message }
+    finish(value)
+  }
+
+  private func finish(_ value: Any?) {
     let result = reply
     reply = nil
     sessionID = nil
+    recordingEnd = nil
     timeout?.cancel(); timeout = nil
-    engine.stop()
-    if tapped { engine.inputNode.removeTap(onBus: 0); tapped = false }
+    stopMicrophone()
     request?.endAudio(); request = nil
     task?.cancel(); task = nil
     recognizer = nil
-    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    lastTranscript = ""
     result?(value)
   }
-  private func fail(_ message: String, code: String = "offline_speech") { finish(FlutterError(code: code, message: message, details: nil)) }
+
+  private func fail(_ message: String, code: String = "offline_speech") {
+    finish(FlutterError(code: code, message: message, details: nil))
+  }
 }
 

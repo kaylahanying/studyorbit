@@ -41,16 +41,17 @@ void main() {
   Future<void> openCapture(WidgetTester tester, StudyController store) async {
     await tester.pumpWidget(StudyOrbitApp(store: store));
     await tapText(tester, 'Add study tasks');
+    await tapText(tester, 'Text');
   }
 
   testWidgets('Desktop keeps sidebar navigation and the local empty timeline', (tester) async {
     size(tester, 1440);
     final store = await controller();
     await tester.pumpWidget(StudyOrbitApp(store: store));
-    expect(find.text('My study space'), findsOneWidget);
-    expect(find.text('Your evening starts here'), findsOneWidget);
+    expect(find.byType(NavigationBar), findsNothing);
+    expect(find.text('Load sample tasks'), findsOneWidget);
     await tapText(tester, 'Tasks');
-    expect(find.text('Every small task is a step forward.'), findsOneWidget);
+    expect(find.text('Search tasks or subjects'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
@@ -74,13 +75,13 @@ void main() {
     await tester.pumpAndSettle();
     final restored = await controller(repository: repository, gateway: gateway);
     await tester.pumpWidget(StudyOrbitApp(key: UniqueKey(), store: restored));
-    await tapText(tester, '1 saved drafts to review');
+    await tapText(tester, '1 saved draft to review');
     await tapText(tester, 'I checked the source, deadlines and time estimates');
     await tapText(tester, 'Confirm and add 1 task');
     expect(restored.tasks.single.title, 'Math exercises, 30 minutes');
     expect(restored.drafts, isEmpty);
     await tapText(tester, 'Calendar');
-    expect(find.text('See your days ahead.'), findsOneWidget);
+    expect(find.byTooltip('Next month'), findsOneWidget);
     await tester.ensureVisible(find.text('No deadline').last);
     expect(tester.takeException(), isNull);
   });
@@ -113,6 +114,59 @@ void main() {
     expect(store.evidence.last.text, 'review\nClarification: Math review for 30 minutes');
     expect(store.drafts.single.kind, TaskKind.review);
     expect(store.tasks, isEmpty);
+  });
+
+  testWidgets('A phone can resolve a shared time, review both drafts and see them on the right day', (tester) async {
+    size(tester);
+    final tomorrow = calendarDayAfter(DateTime.now());
+    final date = calendarDateKey(tomorrow);
+    const math = '明天晚上7点到7点半复习数学';
+    const english = '同一时间还想背半小时英语单词';
+    const text = '$math，$english。';
+    const answer = '英语，明晚八点到八点半';
+    final gateway = FakeHostedGateway();
+    gateway.respond = (operation, input) {
+      final clarified = input['sourceText'] == '$text\nClarification: $answer';
+      return {
+        'questions': <String>[],
+        'tasks': [
+          wireTask(title: 'Math review', kind: 'revision', sourceQuote: math,
+            scheduledFor: date, windowStartMinute: 1140, windowEndMinute: 1170),
+          wireTask(title: 'Vocabulary', subject: 'English', kind: 'revision', sourceQuote: english,
+            scheduledFor: date, windowStartMinute: clarified ? 1200 : 1140,
+            windowEndMinute: clarified ? 1230 : 1170),
+        ],
+      };
+    };
+    final store = await controller(gateway: gateway);
+    await openCapture(tester, store);
+    await tester.enterText(find.byType(TextField), text);
+    await tapText(tester, 'Extract tasks with AI');
+    await tapText(tester, 'Share text once');
+    expect(find.textContaining('共需 60 分钟'), findsOneWidget);
+    expect(store.drafts, isEmpty);
+    await tester.enterText(find.widgetWithText(TextField, 'Your clarification'), answer);
+    await tapText(tester, 'Extract tasks with AI');
+    await tapText(tester, 'Share text once');
+    expect(store.drafts.map((t) => t.windowStartMinute), [1140, 1200]);
+    expect(store.tasks, isEmpty);
+    await tapText(tester, 'I checked the source, deadlines and time estimates');
+    await tapText(tester, 'Confirm and add 2 tasks');
+    await tester.pumpAndSettle();
+    await tapText(tester, 'Calendar');
+    expect(find.text('Vocabulary'), findsNothing);
+    if (tomorrow.month != DateTime.now().month) {
+      await tester.tap(find.byTooltip('Next month'));
+      await tester.pump();
+    }
+    final day = find.byKey(ValueKey('calendar-$date'));
+    await tester.ensureVisible(day);
+    await tester.tap(day);
+    await tester.pump();
+    expect(find.text('Math review'), findsOneWidget);
+    expect(find.textContaining('19:00–19:30'), findsOneWidget);
+    expect(find.text('Vocabulary'), findsOneWidget);
+    expect(find.textContaining('20:00–20:30'), findsOneWidget);
   });
 
   testWidgets('Local bare review keeps input and asks for details without upload', (tester) async {
@@ -188,7 +242,7 @@ void main() {
       tasks: [original], drafts: [draft]));
     final store = await controller(repository: repository);
     await tester.pumpWidget(StudyOrbitApp(store: store));
-    await tapText(tester, '1 saved drafts to review');
+    await tapText(tester, '1 saved draft to review');
     expect(find.textContaining('Update existing: Math review'), findsOneWidget);
     expect(find.textContaining('Study on ${calendarDateKey(tomorrow)} · 18:00–21:00'), findsOneWidget);
     expect(store.tasks.single.scheduledFor, now);
@@ -211,7 +265,7 @@ void main() {
     expect(restored.drafts.single.sourceQuote, 'Move Math review to tomorrow evening');
     expect(restored.drafts.single.windowEndMinute, 1200);
     await tester.pumpWidget(StudyOrbitApp(key: UniqueKey(), store: restored));
-    await tapText(tester, '1 saved drafts to review');
+    await tapText(tester, '1 saved draft to review');
     expect(find.textContaining('18:00–20:00'), findsOneWidget);
     await tapText(tester, 'I checked the source, deadlines and time estimates');
     await tapText(tester, 'Confirm and add 1 task');
@@ -399,7 +453,7 @@ void main() {
     await tapText(tester, 'Tasks');
     expect(find.text('Review notes'), findsOneWidget);
     await tapText(tester, 'Calendar');
-    expect(find.text('See your days ahead.'), findsOneWidget);
+    expect(find.byTooltip('Next month'), findsOneWidget);
     await tapText(tester, 'My space');
     expect(find.text('Your study space'), findsOneWidget);
     expect(find.textContaining('Test provider'), findsOneWidget);
@@ -424,10 +478,10 @@ void main() {
     await tapText(tester, 'Tomorrow');
     await tapText(tester, 'Use local plan');
     expect(gateway.requests, isEmpty);
-    expect(find.text('Local plan · deterministic scheduling'), findsOneWidget);
-    expect(find.text('Future-only review'), findsOneWidget);
+    expect(find.text('Using local plan'), findsOneWidget);
+    expect(find.text('Future-only review'), findsNWidgets(2)); // Spotlight and schedule.
     expect(find.text('16:00'), findsOneWidget);
-    expect(find.text('Planning day: ${tomorrow.year}/${tomorrow.month}/${tomorrow.day}'), findsOneWidget);
+    expect(find.text(MaterialLocalizations.of(tester.element(find.byType(Home))).formatFullDate(tomorrow)), findsOneWidget);
     await tapText(tester, 'AI plan');
     expect(find.text('Share text for AI planning?'), findsOneWidget);
     expect(find.text('Planning date: ${tomorrow.year}/${tomorrow.month}/${tomorrow.day}'), findsOneWidget);
@@ -439,11 +493,61 @@ void main() {
     expect((gateway.requests.single['input'] as Map<String, dynamic>)['day'], key);
     expect(store.snapshot.adviceByDate.keys, contains(key));
     expect(tester.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'Tomorrow')).selected, isTrue);
-    expect(find.text('Future-only review'), findsOneWidget);
+    expect(find.text('Future-only review'), findsNWidgets(2)); // Spotlight and schedule.
     expect(find.text('16:00'), findsOneWidget);
     await tapText(tester, 'Use local plan');
     expect(tester.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'Tomorrow')).selected, isTrue);
-    expect(find.text('Future-only review'), findsOneWidget);
+    expect(find.text('Future-only review'), findsNWidgets(2)); // Spotlight and schedule.
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Task search combines with filters and can reset an empty result', (tester) async {
+    size(tester, 375);
+    final store = await controller();
+    await store.add([
+      StudyTask(id: 'reading', title: 'Read chapter', subject: 'English', due: null, minutes: 20),
+      StudyTask(id: 'algebra', title: 'Polynomials', subject: 'Math', due: null, minutes: 25),
+    ]);
+    await tester.pumpWidget(StudyOrbitApp(store: store));
+    await tapText(tester, 'Tasks');
+    await tester.enterText(find.byType(TextField), 'MATH');
+    await tester.pump();
+    expect(find.text('Read chapter'), findsNothing);
+    expect(find.text('Polynomials'), findsOneWidget);
+    await tapText(tester, 'Completed');
+    expect(find.text('No matching tasks'), findsOneWidget);
+    await tapText(tester, 'Clear filters');
+    expect(find.text('Read chapter'), findsOneWidget);
+    expect(find.text('Polynomials'), findsOneWidget);
+  });
+
+  testWidgets('Calendar opens the chosen evening at large text sizes', (tester) async {
+    size(tester, 375);
+    tester.platformDispatcher.textScaleFactorTestValue = 2;
+    tester.platformDispatcher.accessibilityFeaturesTestValue = const FakeAccessibilityFeatures(disableAnimations: true);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
+    final store = await controller();
+    final date = calendarDayAfter(DateTime.now(), 3);
+    await store.add([StudyTask(id: 'one', title: 'Review fractions', subject: 'Math',
+      scheduledFor: date, due: date, minutes: 20)]);
+    await tester.pumpWidget(StudyOrbitApp(store: store));
+    await tapText(tester, 'Calendar');
+    if (date.month != DateTime.now().month) {
+      await tester.tap(find.byTooltip('Next month'));
+      await tester.pump();
+    }
+    final cell = find.byKey(ValueKey('calendar-${calendarDateKey(date)}'));
+    await tester.ensureVisible(cell);
+    await tester.tap(cell);
+    await tester.pump();
+    expect(find.text('Review fractions'), findsOneWidget);
+    await tapText(tester, 'Plan this day');
+    expect(find.text('Start focus'), findsOneWidget);
+    tester.view.physicalSize = const Size(844, 375);
+    await tester.pump();
+    await tapText(tester, 'Start focus');
+    expect(find.text('Focus mode'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 

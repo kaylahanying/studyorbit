@@ -15,8 +15,7 @@ List<StudyTask> parseDrafts(String input, DateTime now) =>
 BasicParseResult parseBasicInput(String input, DateTime now) {
   final drafts = <StudyTask>[];
   final questions = <String>[];
-  final exam = RegExp(r'考试|考試|\b(?:exam|test|quiz)\b', caseSensitive: false);
-  final review = RegExp(r'复习|複習|订正|訂正|\b(?:review|revise|revision|correct|corrections)\b', caseSensitive: false);
+  final review = RegExp(r'复习|複習|订正|訂正|\b(?:review|revise|revision|correct|corrections)\b|' + spokenStudy.pattern, caseSensitive: false);
   final preview = RegExp(r'预习|預習|\b(?:preview|prepare|preparation|read ahead)\b', caseSensitive: false);
   final homework = RegExp(r'作业|作業|练习|練習|阅读|閱讀|\b(?:homework|assignment|essay|questions?|study|read|worksheet|practice|complete|finish)\b', caseSensitive: false);
   final linkedQuote = clarifiedStudyQuote(input);
@@ -30,11 +29,11 @@ BasicParseResult parseBasicInput(String input, DateTime now) {
       continue;
     }
     final lower = line.toLowerCase();
-    final positiveExam = hasPositiveIntent(line, exam);
+    final positiveExam = hasPositiveIntent(line, examIntent);
     final positiveReview = hasPositiveIntent(line, review);
     final positivePreview = hasPositiveIntent(line, preview);
     final positiveHomework = hasPositiveIntent(line, homework);
-    final hasActionWord = [exam, review, preview, homework].any((p) => p.hasMatch(line));
+    final hasActionWord = [examIntent, review, preview, homework].any((p) => p.hasMatch(line));
     if (hasActionWord && !positiveExam && !positiveReview && !positivePreview && !positiveHomework) continue;
     // Completed/historical observations are evidence, not new assignments.
     if (RegExp(r'\b(?:already|finished|completed|last exam|had an? exam)\b|\b(?:exam|test|quiz)\s+(?:was|is over|has finished)\b|已经|已經|考完|做完|完成了|考试结束|考試結束', caseSensitive: false).hasMatch(line) &&

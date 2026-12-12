@@ -1,6 +1,6 @@
 # Study Executive Assistant
 
-Internal codename: **StudyOrbit**. Flutter 学习规划应用；保留当前界面与手机 OCR / 离线语音，接入托管 AI、加密本地数据和密码备份。Schoology 自动同步、账号云同步及订阅不在本次范围内。
+Internal codename: **StudyOrbit**. Flutter 学习规划应用。首页显示所选晚上的下一项学习任务，可直接进入专注。任务页按标题或科目搜索；日历区分学习、截止和考试日期，选中未来 30 天内的日期可用 `Plan this day` 查看当晚安排。学习统计、课程、托管 AI 和加密备份在 `My space`。Schoology 自动同步、账号云同步及订阅不在本次范围内。
 
 ## 架构与职责
 
@@ -36,8 +36,8 @@ flutter run --dart-define=STUDYORBIT_API_ORIGIN=https://your-pilot.example
 
 ## 学习流程
 
-1. 输入文字，或在支持的手机上拍照 OCR / 离线语音转录。
-2. 检查文字；明确同意后才发送文字及必要学习上下文给服务器与模型供应商。照片和录音不随模型请求上传。
+1. 点手机底栏中央麦克风进入语音页，再点大圆形按钮录音。默认使用阿里云新加坡节点的 [Qwen Audio 3.1 ASR Flash](https://www.alibabacloud.com/help/en/model-studio/qwen-audio-asr-http-api) 多语言转写，单段最多 30 秒。停止后点 `Send this recording once` 才会通过学习服务向阿里云发送这一段录音。也可以丢弃、切换为手机端 `On device` 英文离线识别，或使用文字和拍照 OCR。
+2. 学习服务不保存录音，供应商按其自身政策处理。转写结果需先审阅再追加，已有文字不会被覆盖。AI 任务提取是单独授权的文字请求，不包含录音和照片。
 3. 检查草稿、原文依据、截止日期、估时与步骤，再确认加入任务。未知截止日保持未知，不默认变成明天；题号范围不能当日期。
 4. 批改反馈可单独保存为证据，不强行变成新作业。后续复习建议必须有原文或学生明确提供的背景依据。
 5. 选择 AI 规划或明确选择本地规划；模型建议仍是待审阅草稿，不能阻断已有计划的执行。
@@ -49,6 +49,7 @@ flutter run --dart-define=STUDYORBIT_API_ORIGIN=https://your-pilot.example
 ### 口述时间与日历修改
 
 - 考试是日历事件，不作为今天的学习时长；作业截止日与希望学习的日期、时段分别保存。“明晚复习半小时”不会变成“今天做、明天截止”。
+- 可在一句里改口，例如“明晚复习数学 40 分钟，啊不对，改成后天晚上 20 分钟”。两项任务在同一指定时段内排不下时，会先询问；可按“英语，明晚八点到八点半”补充新时段。
 - 日期理解支持中英文数字、口述天数和周数；未提供截止日期就不填写截止日。只说“复习”时会询问缺少的信息，回答会和原文一起供下一次提取审阅。
 - “把明天的数学复习移到周五”生成待确认的修改，保留原任务 ID 和实际专注记录；期间原任务被改动时拒绝覆盖。多个可能目标时需要先明确目标。
 - 有明确考试日期并表达备考需要时，AI 可以建议考前分散复习；自行选择的复习节奏会标为建议，不冒充原文要求，确认后才进入日历。明确要求每周复习时，不会擅自改成每天。
@@ -80,12 +81,17 @@ STUDYORBIT_ORIGIN=https://your-pilot.example
 STUDYORBIT_SESSION_SECRET=<32-or-more-random-characters>
 STUDYORBIT_INVITE_CODE=<12-or-more-random-characters>
 STUDYORBIT_API_KEY=<operator-provider-key>
-STUDYORBIT_BASE_URL=https://your-provider.example/v1
-STUDYORBIT_MODEL=<structured-JSON-capable-model>
+STUDYORBIT_BASE_URL=https://open.bigmodel.cn/api/paas/v4
+STUDYORBIT_MODEL=glm-5.3-flash
+DASHSCOPE_API_KEY=<singapore-model-studio-key>
 STUDYORBIT_DATABASE=/var/lib/studyorbit/studyorbit.sqlite
 ```
 
 配置文件放在源码和 `build/web` 之外，数据库目录仅服务用户可读写，并使用持久磁盘。每个数据库运行一个应用实例；不能把配额数据库放在会随部署消失的临时文件系统里。
+
+默认由智谱 GLM 处理任务提取和规划。录音转写单独使用阿里云新加坡区 `DASHSCOPE_API_KEY`，不读取智谱语音凭据，也不自动切换供应商。未配置百炼密钥时仍可用文字和手机离线识别。`/api/transcribe` 与其他模型请求共用应用配额；反向代理需允许最大 960044 字节的 WAV 请求。手机原生包必须设置 `STUDYORBIT_API_ORIGIN`。
+
+若 `/api/transcribe` 返回 `429` 且错误码为 `speech_limit`，请检查百炼语音模型的可用额度和速率限制。录音保留在当前页面，可手动重试；关闭页面或丢弃后不能恢复。
 
 会话使用 HttpOnly / SameSite=Strict cookie；生产环境加 Secure。API 执行 Origin、CSRF、明确同意、文本大小及精确结构校验。会话与全局日配额、并发预留跨重启保留；已派发但失败的模型请求也计入额度，因为上游可能已经计费。邀请只是 AI 访问权限，不是云账号。
 
@@ -93,10 +99,10 @@ STUDYORBIT_DATABASE=/var/lib/studyorbit/studyorbit.sqlite
 
 ## 手机能力与发布边界
 
-- Android：最低 API 24；离线语音要求 API 31+、设备支持 on-device recognizer 且英文模型已安装。不回退云端语音。
-- iOS：最低 15.5；语音强制 on-device recognition。需要完整且兼容的 Xcode、CocoaPods、签名和真机权限验证。
-- Web：可以使用托管 AI 与文字流程；原生相机 OCR、离线语音入口必须说明需要手机，不生成伪造识别结果。
-- 当前原生 OCR 使用 Latin 脚本，离线语音使用 `en-US`；支持中文文字显示不代表已经支持中文 OCR 或中文离线语音。
+- Android：最低 API 24；离线语音要求 API 31+、设备支持 on-device recognizer 且英文模型已安装。Android 暂不区分最终结果和未完成的结果；应用会提示先检查。不回退云端语音。
+- iOS：最低 15.5；离线选项使用 Apple 设备端识别，单次最多 50 秒。还需用签名包及真机验证麦克风、权限和中断行为。
+- Web：在 HTTPS 或 loopback 上允许麦克风即可录音并申请模型转写。原生相机 OCR 和离线语音仅限手机应用。
+- 当前原生 OCR 使用 Latin 脚本；离线语音只支持英语（Android 使用 `en-US`，iOS 优先使用可用的本机英语地区模型）。支持中文文字显示不代表已支持中文 OCR 或中文离线语音。
 - 专注离开前台时暂停与保存；没有新增后台系统通知保证。
 - 这次迁移版本不因为旧版本曾上传 TestFlight 就自动视作已经通过 iOS 发布验收。
 - Codemagic 构建原生包前要求 `STUDYORBIT_API_ORIGIN` 为 HTTPS，并将其作为公开配置传入 Flutter；详见 [iOS 构建说明](docs/codemagic-ios.md)。
@@ -132,7 +138,7 @@ flutter build web --release --no-web-resources-cdn
 - `lib/domain/`：任务、来源证据、日期语义与确定性排程。
 - `lib/data/`：加密仓库、旧数据迁移和密码备份。
 - `server/`：同源服务、提示词、模型适配和 SQLite 会话/配额。
-- `android/.../MainActivity.kt`、`ios/Runner/AppDelegate.swift`：严格设备端语音。
+- `lib/services/voice_recorder.dart`：内存录音；`server/` 的 `/api/transcribe` 负责模型转写。`android/.../MainActivity.kt`、`ios/Runner/AppDelegate.swift` 提供可选的设备端语音。
 - `test/`：领域、迁移/恢复、AI 边界与实际界面行为回归。
 
 ## 字体资源

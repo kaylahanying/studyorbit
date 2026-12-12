@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 
@@ -24,6 +25,8 @@ class HostedAiStatus {
     required this.model,
     required this.remaining,
     required this.dailyLimit,
+    this.speechProvider = '',
+    this.speechModel = '',
     this.error,
   });
   final bool authenticated;
@@ -33,6 +36,7 @@ class HostedAiStatus {
   final String model;
   final int remaining;
   final int dailyLimit;
+  final String speechProvider, speechModel;
   final String? error;
 }
 
@@ -155,6 +159,59 @@ class HostedAiGateway {
     );
   }
 
+  static const speechProvider = 'dashscope-intl.aliyuncs.com';
+  static const speechModel = 'qwen-audio-3.1-asr-flash';
+
+  /// One clip per approval. Never send task context or reuse text consent.
+  Future<String> transcribe(Uint8List wav, {required bool consent}) async {
+    if (!consent) {
+      throw const HostedAiException(
+        'consent',
+        'Approve this recording before sending it.',
+      );
+    }
+    if (wav.length < 8044 || wav.length > 960044 || wav.length.isOdd) {
+      throw const HostedAiException(
+        'audio',
+        'Record between 0.25 and 30 seconds of speech.',
+      );
+    }
+    final session = await status();
+    if (session.speechProvider != speechProvider ||
+        session.speechModel != speechModel) {
+      throw const HostedAiException(
+        'configuration',
+        'Voice transcription is unavailable. Check the study service or use text.',
+      );
+    }
+    if (!session.authenticated) {
+      throw const HostedAiException(
+        'session',
+        'Sign in with your invitation in My space before recording.',
+      );
+    }
+    if (session.remaining == 0) {
+      throw const HostedAiException(
+        'limit',
+        'Your daily AI allowance is used up.',
+      );
+    }
+    final result = await _request(
+      'POST',
+      '/api/transcribe',
+      csrf: true,
+      audio: wav,
+    );
+    final text = result['text'];
+    if (text is! String || text.trim().isEmpty || text.length > 8000) {
+      throw const HostedAiException(
+        'response',
+        'No usable transcript returned. Try a clearer recording.',
+      );
+    }
+    return text.trim();
+  }
+
   HostedAiStatus _status(Map<String, dynamic> value) {
     final authenticated = value['authenticated'];
     final configured = value['configured'];
@@ -163,6 +220,8 @@ class HostedAiGateway {
     final dailyLimit = value['dailyLimit'];
     final provider = value['provider'];
     final model = value['model'];
+    final speechHost = value['speechProvider'] ?? '';
+    final speechName = value['speechModel'] ?? '';
     final token = value['csrfToken'];
     final error = value['error'];
     if (authenticated is! bool ||
@@ -178,6 +237,10 @@ class HostedAiGateway {
         provider.length > 300 ||
         model is! String ||
         model.length > 200 ||
+        speechHost is! String ||
+        speechHost.length > 300 ||
+        speechName is! String ||
+        speechName.length > 200 ||
         (error != null && (error is! String || error.length > 500)) ||
         (authenticated &&
             (token is! String || !RegExp(r'^[a-f0-9]{64}$').hasMatch(token)))) {
@@ -187,13 +250,17 @@ class HostedAiGateway {
       );
     }
     _csrf = authenticated ? token as String : null;
-    _lastError = error == null ? null : 'Hosted study AI is unavailable. Manual tasks remain available.';
+    _lastError = error == null
+        ? null
+        : 'Hosted study AI is unavailable. Manual tasks remain available.';
     return HostedAiStatus(
       authenticated: authenticated,
       configured: configured,
       requiresInvite: requiresInvite,
       provider: provider,
       model: model,
+      speechProvider: speechHost,
+      speechModel: speechName,
       remaining: remaining,
       dailyLimit: dailyLimit,
       error: _lastError,
@@ -204,6 +271,7 @@ class HostedAiGateway {
     String method,
     String path, {
     Map<String, dynamic>? body,
+    Uint8List? audio,
     bool csrf = false,
   }) async {
     final origin = _origin;
@@ -225,7 +293,12 @@ class HostedAiGateway {
           }
           request.headers['X-CSRF-Token'] = _csrf!;
         }
-        if (body != null) {
+        if (audio != null) {
+          request.headers['Content-Type'] = 'audio/wav';
+          request.headers['X-Audio-Consent'] = 'once';
+          request.headers['X-Speech-Model'] = speechModel;
+          request.bodyBytes = audio;
+        } else if (body != null) {
           request.headers['Content-Type'] = 'application/json';
           request.body = jsonEncode(body);
           if (request.bodyBytes.length > 384 * 1024) {
@@ -264,11 +337,35 @@ class HostedAiGateway {
         }
         if (response.statusCode < 200 || response.statusCode >= 300) {
           // Never echo arbitrary server/proxy error bodies or HTML pages.
+          if (audio != null &&
+              [400, 413, 415, 422].contains(response.statusCode)) {
+            throw const HostedAiException(
+              'audio',
+              'The clip could not be read. Record a new one.',
+            );
+          }
+          if (audio != null && response.statusCode == 429) {
+            throw const HostedAiException(
+              'limit',
+              'Voice service busy or quota reached. Keep this clip open to retry later, or discard it to type.',
+            );
+          }
+          if (audio != null && response.statusCode == 502) {
+            throw const HostedAiException(
+              'provider',
+              'Transcription failed. Try again or use text.',
+            );
+          }
           throw _httpError(response.statusCode);
         }
-        if (!RegExp(r'^application/json(?:\s*;|$)', caseSensitive: false)
-            .hasMatch(response.headers['content-type'] ?? '')) {
-          throw const HostedAiException('response', 'The study service returned non-JSON data.');
+        if (!RegExp(
+          r'^application/json(?:\s*;|$)',
+          caseSensitive: false,
+        ).hasMatch(response.headers['content-type'] ?? '')) {
+          throw const HostedAiException(
+            'response',
+            'The study service returned non-JSON data.',
+          );
         }
         final text = utf8.decode(bytes);
         _checkDepth(text);
@@ -342,7 +439,12 @@ class HostedAiGateway {
         (uri.path.isNotEmpty && uri.path != '/') ||
         !(uri.scheme == 'https' ||
             (uri.scheme == 'http' &&
-                {'localhost', '127.0.0.1', '::1', '[::1]'}.contains(uri.host)))) {
+                {
+                  'localhost',
+                  '127.0.0.1',
+                  '::1',
+                  '[::1]',
+                }.contains(uri.host)))) {
       return null;
     }
     return Uri.parse(uri.origin);

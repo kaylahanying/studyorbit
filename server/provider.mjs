@@ -1,4 +1,5 @@
-import { HttpError, parseJson, validateAiResult } from './schema.mjs';
+import { SPEECH_ENDPOINT } from './config.mjs';
+import { HttpError, parseJson, validateAiResult, validateTranscript } from './schema.mjs';
 import { prompts } from './prompts.mjs';
 
 const failure = (code = 'provider') => new HttpError(502, code, 'The study provider could not complete a safe structured response. No AI drafts or advice were applied.');
@@ -38,9 +39,7 @@ function extractionMetadata(result, input) {
   }
 }
 
-export async function callProvider(config, operation, input, { signal, fetcher = fetch } = {}) {
-  const timeout = AbortSignal.timeout(PROVIDER_TIMEOUT_MS);
-  const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
+function chatBody(config, operation, input) {
   const body = JSON.stringify({
     model: config.model, temperature: 0.2, max_tokens: 6000,
     response_format: { type: 'json_object' },
@@ -51,12 +50,34 @@ export async function callProvider(config, operation, input, { signal, fetcher =
     ],
   });
   if (Buffer.byteLength(body) > 400 * 1024) throw new HttpError(413, 'input', 'The study context is too large. Shorten the capture or retained history.');
+  return body;
+}
+
+function speechBody(config, audio) {
+  const data = `data:audio/wav;base64,${audio.toString('base64')}`;
+  return JSON.stringify({
+    model: config.speechModel,
+    input: { messages: [{ role: 'user', content: [{ type: 'input_audio', input_audio: { data } }] }] },
+    parameters: { format: 'wav', sample_rate: '16000' },
+  });
+}
+
+export async function callProvider(config, operation, input, { signal, fetcher = fetch } = {}) {
+  const speech = operation === 'transcribe';
+  const key = speech ? config.speechKey : config.key;
+  const body = speech ? speechBody(config, input) : chatBody(config, operation, input);
+  const maxBytes = speech ? 64 * 1024 : MAX_RESPONSE_BYTES;
+  const timeout = AbortSignal.timeout(PROVIDER_TIMEOUT_MS);
+  const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
   let response;
   let stage = 'transport';
   try {
-    response = await fetcher(config.endpoint, {
+    response = await fetcher(speech ? SPEECH_ENDPOINT : config.endpoint, {
       method: 'POST', redirect: 'error', signal: combined,
-      headers: { Authorization: `Bearer ${config.key}`, 'Content-Type': 'application/json', Accept: 'application/json' },
+      headers: {
+        Authorization: `Bearer ${key}`, Accept: 'application/json',
+        'Content-Type': 'application/json',
+      },
       body,
     });
     stage = 'upstream_status';
@@ -65,7 +86,7 @@ export async function callProvider(config, operation, input, { signal, fetcher =
     }
     stage = 'response_headers';
     if (!/^application\/json(?:\s*;|$)/iu.test(response.headers.get('content-type') || '')) throw failure();
-    if (Number(response.headers.get('content-length') || 0) > MAX_RESPONSE_BYTES) throw failure('response');
+    if (Number(response.headers.get('content-length') || 0) > maxBytes) throw failure('response');
     if (!response.body) throw failure('response');
     stage = 'body';
     const reader = response.body.getReader();
@@ -76,7 +97,7 @@ export async function callProvider(config, operation, input, { signal, fetcher =
         const { done, value } = await reader.read();
         if (done) break;
         length += value.length;
-        if (length > MAX_RESPONSE_BYTES) throw failure('response');
+        if (length > maxBytes) throw failure('response');
         chunks.push(value);
       }
     } finally {
@@ -84,16 +105,25 @@ export async function callProvider(config, operation, input, { signal, fetcher =
       reader.releaseLock();
     }
     stage = 'envelope';
-    const envelope = parseJson(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, length)));
-    const choice = envelope?.choices?.[0];
+    const bytes = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, length);
+    const envelope = parseJson(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
     stage = 'completion';
-    if (!Array.isArray(envelope?.choices) || envelope.choices.length > 8 ||
-        choice?.finish_reason !== 'stop' || choice?.message?.refusal != null ||
-        typeof choice?.message?.content !== 'string' || choice.message.content.length > 180000) throw failure('response');
+    let content;
+    if (speech) {
+      const transcript = envelope?.output?.text;
+      if (envelope?.error != null || envelope?.code != null || typeof transcript !== 'string') throw failure('response');
+      content = validateTranscript(transcript.trim());
+    } else {
+      const choice = envelope?.choices?.[0];
+      if (!Array.isArray(envelope?.choices) || envelope.choices.length > 8 ||
+          choice?.finish_reason !== 'stop' || choice?.message?.refusal != null ||
+          typeof choice?.message?.content !== 'string' || choice.message.content.length > 180000) throw failure('response');
+      content = choice.message.content;
+    }
     stage = 'credential_filter';
-    const content = choice.message.content;
     // Never pass provider metadata, error bodies, credentials, or response headers through.
-    if ([config.key, config.secret, config.invite].some(secret => secret && content.includes(secret))) throw failure('response');
+    if ([config.key, config.speechKey, config.secret, config.invite].some(secret => secret && content.includes(secret))) throw failure('response');
+    if (speech) return { text: content };
     stage = 'structured_json';
     const parsed = parseJson(content);
     stage = 'extraction_source';
@@ -107,8 +137,13 @@ export async function callProvider(config, operation, input, { signal, fetcher =
       operation, stage, status: response?.status,
       network: networkFailureCodes.has(networkCode) ? networkCode : undefined,
     });
-    if (combined.aborted) throw new HttpError(504, 'timeout', 'The study provider timed out. No drafts or advice were applied.');
-    if (error instanceof HttpError && error.status === 413) throw error;
+    if (combined.aborted) throw new HttpError(504, 'timeout', speech
+      ? 'Voice transcription timed out. Try again or type your notes.'
+      : 'The study provider timed out. No drafts or advice were applied.');
+    if (speech && response?.status === 429) {
+      throw new HttpError(429, 'speech_limit', 'The speech provider has reached a rate or quota limit.');
+    }
+    if (speech) throw new HttpError(502, 'provider', 'Could not transcribe this recording. Try again or type your notes.');
     throw failure();
   } finally {
     if (response?.body && !response.body.locked) await response.body.cancel().catch(() => {});

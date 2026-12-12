@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -13,7 +14,54 @@ void main() {
     'dailyLimit': 20, if (authenticated) 'csrfToken': List.filled(64, 'a').join(),
   };
   http.Response json(Object value) => http.Response(jsonEncode(value), 200,
-    headers: {'content-type': 'application/json'});
+    headers: {'content-type': 'application/json; charset=utf-8'});
+
+  test('Speech dispatch requires clip consent, limits and a matching provider', () async {
+    final sent = <http.Request>[];
+    var host = 'other.invalid';
+    final gateway = HostedAiGateway(origin: origin, client: MockClient((request) async {
+      sent.add(request);
+      if (request.method == 'GET') {
+        return json({...session(), 'speechProvider': host, 'speechModel': 'qwen-audio-3.1-asr-flash'});
+      }
+      return json({'text': '  明天复习  '});
+    }));
+    addTearDown(gateway.close);
+    final clip = Uint8List(960044);
+    await expectLater(gateway.transcribe(clip, consent: false), throwsA(isA<HostedAiException>()));
+    for (final n in [0, 8042, 8045, 960046]) {
+      await expectLater(gateway.transcribe(Uint8List(n), consent: true), throwsA(isA<HostedAiException>()));
+    }
+    expect(sent, isEmpty);
+    await expectLater(gateway.transcribe(clip, consent: true), throwsA(isA<HostedAiException>()));
+    expect(sent.single.method, 'GET');
+    host = 'dashscope-intl.aliyuncs.com';
+    expect(await gateway.transcribe(clip, consent: true), '明天复习');
+    final post = sent.singleWhere((r) => r.method == 'POST');
+    expect(post.url.path, '/api/transcribe');
+    expect(post.headers['content-type'], 'audio/wav');
+    expect(post.headers['x-audio-consent'], 'once');
+    expect(post.headers['x-speech-model'], 'qwen-audio-3.1-asr-flash');
+    expect(post.headers['x-csrf-token'], List.filled(64, 'a').join());
+    expect(post.bodyBytes, clip);
+  });
+
+  test('A speech limit is reported without automatically replaying audio', () async {
+    var uploads = 0;
+    final gateway = HostedAiGateway(origin: origin, client: MockClient((request) async {
+      if (request.method == 'GET') {
+        return json({...session(), 'speechProvider': 'dashscope-intl.aliyuncs.com', 'speechModel': 'qwen-audio-3.1-asr-flash'});
+      }
+      uploads++;
+      return http.Response('private provider body', 429);
+    }));
+    addTearDown(gateway.close);
+    await expectLater(gateway.transcribe(Uint8List(8044), consent: true),
+      throwsA(isA<HostedAiException>()
+        .having((e) => e.code, 'error code', 'limit')
+        .having((e) => e.message, 'safe message', isNot(contains('private')))));
+    expect(uploads, 1);
+  });
 
   test('missing consent and unsupported operations never contact service', () async {
     var calls = 0;

@@ -71,7 +71,7 @@
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Choose homework photos to extract text on your device.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Convert spoken study tasks to text using on-device recognition only.</string>
+	<string>Record study tasks for transcription. You can approve sending a clip to the speech model, or choose on-device English recognition.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Turn spoken tasks into text drafts on your device for you to review.</string>
 </dict>
